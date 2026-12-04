@@ -653,7 +653,7 @@ class SettingsView(QWidget):
         self.q_speed = Segmented([("speed", "Speed"), ("balanced", "Balanced"), ("quality", "Quality")], self.cfg.get("quality.speed"))
         self.q_speed.changed.connect(lambda k: self._qset("speed", k))
         c.add_row("Encoder preset", "Speed has the lowest in-game impact.", self.q_speed)
-        c.add_row("GPU zero-copy", "Frames go straight from the screen to the encoder without touching the CPU (SDR, native resolution).",
+        c.add_row("GPU zero-copy", "Frames go straight from the screen to the encoder without touching the CPU, so recording costs your game almost nothing. AMD also keeps scaled-down and Keep HDR10 recordings on the GPU.",
                   toggle(self.cfg, "quality.zero_copy"))
         self.enc_status = QLabel("Checking encoders…")
         self.enc_status.setObjectName("muted")
@@ -731,7 +731,8 @@ class SettingsView(QWidget):
         c.lay.addSpacing(6)
         m = QLabel("Auto-fix: clips look like your screen and play right everywhere (Discord, phones). "
                    "Keep HDR10: true HDR files for HDR TVs/YouTube (look washed out on SDR screens). "
-                   "Windows default: what most recorders do — fastest, but anything brighter than 80 nits blows out.")
+                   "Windows default: what most recorders do — fastest, but anything brighter than 80 nits blows out. "
+                   "Auto-fix runs through the CPU and can cost FPS in games; Keep HDR10 on an AMD GPU and Windows default don't.")
         m.setObjectName("muted")
         m.setWordWrap(True)
         c.add(m)

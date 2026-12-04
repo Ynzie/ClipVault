@@ -64,7 +64,7 @@ DEFAULTS: dict = {
         "framerate_mode": "vfr",   # vfr | cfr
         "games": ["iw4x.exe", "iw4m.exe", "VRChat.exe", "Rocksmith2014.exe", "Lethal Company.exe",
                   "cod.exe", "cs2.exe", "VALORANT-Win64-Shipping.exe", "r5apex.exe",
-                  "FortniteClient-Win64-Shipping.exe", "javaw.exe"],
+                  "FortniteClient-Win64-Shipping.exe", "javaw.exe", "osu!.exe"],
         "ignored_java": [],     # Java apps (by window name) marked "Not a game"
         "ignored": ["explorer.exe", "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "Discord.exe",
                     "Spotify.exe", "ClipVault.exe", "Medal.exe", "steamwebhelper.exe", "AfterFX.exe",
@@ -218,6 +218,13 @@ class Config:
             if not hk.get("clip_alt") and "shift+f8" not in {str(x).lower() for x in hk.values()}:
                 hk["clip_alt"] = "Shift+F8"
             self.data["cfg_version"] = 4
+        if v < 5:  # osu! (stable and lazer both run as osu!.exe; often windowed, so the fullscreen check misses it)
+            rec = self.data["recording"]
+            games, ign = list(rec.get("games", [])), {x.lower() for x in rec.get("ignored", [])}
+            if "osu!.exe" not in (g.lower() for g in games) and "osu!.exe" not in ign:
+                games.append("osu!.exe")
+            rec["games"] = games
+            self.data["cfg_version"] = 5
 
     def get(self, dotted: str, default=None):
         cur = self.data

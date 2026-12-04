@@ -14,7 +14,7 @@ PRETTY = {
     "iw4x": "IW4x (MW2)", "iw4m": "IW4x (MW2)", "vrchat": "VRChat", "rocksmith2014": "Rocksmith 2014",
     "lethal company": "Lethal Company", "cs2": "Counter-Strike 2", "valorant-win64-shipping": "VALORANT",
     "r5apex": "Apex Legends", "fortniteclient-win64-shipping": "Fortnite", "javaw": "Minecraft",
-    "cod": "Call of Duty", "galacticracer": "Galactic Racer",
+    "cod": "Call of Duty", "galacticracer": "Galactic Racer", "osu!": "osu!",
 }
 
 

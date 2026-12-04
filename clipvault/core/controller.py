@@ -109,10 +109,12 @@ class PadShortcuts:
         last_scan = 0.0
         while not self._stop.is_set():
             now = time.time()
-            # asking an empty slot is slow on some systems: only rescan for new controllers every 2 s
-            slots = range(4) if now - last_scan > 2 or not self.connected else sorted(self.connected)
-            if now - last_scan > 2:
+            # asking an empty slot is slow on some systems: only rescan for new controllers every 2 s, and
+            # between rescans poll just the connected ones (none at all when no controller is plugged in)
+            rescan = now - last_scan > 2
+            if rescan:
                 last_scan = now
+            slots = range(4) if rescan else sorted(self.connected)
             for slot in slots:
                 try:
                     m = self._state(slot)

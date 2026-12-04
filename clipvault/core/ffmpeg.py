@@ -311,11 +311,28 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
            f":draw_mouse={1 if rec.get('show_cursor') else 0}:dup_frames={1 if cfr else 0}"
            f":output_fmt={'16bit' if hdr_mode in ('tonemap', 'hdr10') else '8bit'}")
 
-    zero_copy = (q.get("zero_copy", True) and not force_cpu_path and hdr_mode in ("sdr", "windows")
-                 and out_w is None and vendor in ("amf", "nvenc"))
+    # Zero-copy: frames stay on the GPU from ddagrab to the encoder. The filtered path below downloads every
+    # frame to system memory (an HDR frame is 8 bytes a pixel: ~1.8 GB/s at 1440p60) and converts it on the
+    # CPU - that's what made games stutter while recording.
+    gpu_ok = q.get("zero_copy", True) and not force_cpu_path
+    sdr_like = hdr_mode in ("sdr", "windows")
+    zero_copy = gpu_ok and sdr_like and out_w is None and vendor in ("amf", "nvenc")
+    # AMD: downscale on the GPU (vpp_amf) instead of in swscale on the CPU
+    amf_scale = gpu_ok and sdr_like and out_w is not None and vendor == "amf" and has_filter("vpp_amf")
+    # AMD + HEVC: the encoder takes ddagrab's scRGB float frames as they are and writes PQ BT.2020 itself.
+    # It converts to whatever the frames are tagged as, so tag them HDR10 (it then matches hdr10_chain).
+    amf_hdr10 = gpu_ok and hdr_mode == "hdr10" and out_w is None and enc == "hevc_amf"
 
     if zero_copy:
-        vchain = "null"
+        # AMF converts BGRA to YUV by what the frames say they are; ddagrab says "gbr, full range", which made
+        # files players decode with the wrong colours. Tell it the truth: BT.709, limited range.
+        vchain = "setparams=color_trc=bt709:color_primaries=bt709:colorspace=bt709:range=tv" if vendor == "amf" else "null"
+    elif amf_scale:
+        vchain = (f"vpp_amf=w={out_w}:h={out_h}:format=nv12:scale_type=bicubic"
+                  ":color_profile=bt709:out_color_range=studio"
+                  ",setparams=color_trc=bt709:color_primaries=bt709:colorspace=bt709:range=tv")
+    elif amf_hdr10:
+        vchain = "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc:range=tv"
     elif hdr_mode == "tonemap":
         vchain = f"hwdownload,format={hdrmod.CAPTURE_PIXFMT}," + hdrmod.tonemap_chain(h, display_hdr, out_w, out_h)
     elif hdr_mode == "hdr10":
@@ -323,7 +340,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     else:
         size = f"{out_w}:{out_h}:flags=bicubic:" if out_w else ""
         vchain = f"hwdownload,format=bgra,scale={size}out_color_matrix=bt709:out_range=tv,format=nv12"
-    if cfr and not zero_copy:
+    if cfr and not zero_copy and not amf_hdr10:
         vchain += f",fps={fps}"
 
     if not IS_WIN:  # dev/test harness: synthetic source standing in for ddagrab
@@ -374,7 +391,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     args += video_encoder_args(vendor, enc, q, fps, ten_bit)
     if ten_bit:
         args += hdrmod.HDR10_ENCODER_FLAGS
-    elif not zero_copy:
+    elif not zero_copy or vendor == "amf":
         args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     if labels:
         args += ["-c:a", "aac", "-b:a", f"{int(a.get('bitrate_k', 192))}k", "-ar", "48000"]
@@ -395,13 +412,16 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
                  "-segment_list", str(run_dir / "segments.csv"), "-segment_list_type", "csv",
                  str(run_dir / "seg_%06d.ts")]
 
-    desc = f"{VENDOR_LABEL.get(vendor, vendor)} · {enc} · {'zero-copy' if zero_copy else 'filtered'}"
+    gpu_path = zero_copy or amf_scale or amf_hdr10
+    desc = f"{VENDOR_LABEL.get(vendor, vendor)} · {enc} · {'zero-copy' if gpu_path else 'filtered'}"
+    if amf_scale:
+        desc += f" · GPU scale {out_w}x{out_h}"
     if hdr_mode == "tonemap":
         desc += " · HDR→SDR (GPU)"
     elif hdr_mode == "hdr10":
         desc += " · HDR10"
-    plan = RecordPlan(args, vendor, enc, hdr_mode, zero_copy, desc, titles)
-    plan.signature = (enc, hdr_mode, zero_copy, out_w, out_h, mon.get("w"), mon.get("h"), fps, tuple(titles),
+    plan = RecordPlan(args, vendor, enc, hdr_mode, gpu_path, desc, titles)
+    plan.signature = (enc, hdr_mode, gpu_path, out_w, out_h, mon.get("w"), mon.get("h"), fps, tuple(titles),
                       q.get("rate_control"), cfr)
     return plan
 
