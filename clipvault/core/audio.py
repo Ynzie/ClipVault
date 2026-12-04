@@ -1022,16 +1022,31 @@ class Passthrough(threading.Thread):
         if not dev or dev.name != self.device_name:
             self.on_state(False, f"Output device not found: {self.device_name}")
             return
-        self.out_rate = dev.rate
-        try:
-            stream = pa.open(format=pyaudio.paInt16, channels=2, rate=dev.rate, output=True,
-                             output_device_index=dev.index, frames_per_buffer=480, stream_callback=self._callback)
-            stream.start_stream()
-        except Exception as e:
-            log.exception("virtual mic open failed")
-            self.on_state(False, f"Couldn't open {self.device_name}: {e}")
+        # VB-Cable has two inputs into the same 'CABLE Output' ('CABLE Input' and 'CABLE In 16ch') and only one
+        # can be in use at a time: the other refuses to open ('Invalid device'). Either reaches Discord, so
+        # if the chosen one is taken, use its twin rather than failing (or playing into nothing).
+        fam = _cable_family(self.device_name)
+        twins = [d for d in list_devices().get("output", [])
+                 if fam and d.name != dev.name and _cable_family(d.name) == fam and is_virtual_output(d.name)]
+        stream, err = None, None
+        for cand in [dev] + twins:
+            try:
+                stream = pa.open(format=pyaudio.paInt16, channels=2, rate=cand.rate, output=True,
+                                 output_device_index=cand.index, frames_per_buffer=480, stream_callback=self._callback)
+                stream.start_stream()
+            except Exception as e:
+                stream, err = None, err or e
+                continue
+            if cand is not dev:
+                log.info("virtual mic: %s is in use, sending to %s (same cable)", dev.name, cand.name)
+            dev = cand
+            break
+        if stream is None:
+            log.warning("virtual mic open failed: %s", err)
+            self.on_state(False, f"Couldn't open {self.device_name}: {err}")
             return
-        self.on_state(True, f"Live → {self.device_name}")
+        self.out_rate = dev.rate
+        self.on_state(True, f"Live → {dev.name}")
         max_frames = int(dev.rate * 0.12)  # keep at most 120 ms queued
         try:
             while not self._halt.is_set():
