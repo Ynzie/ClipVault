@@ -709,12 +709,31 @@ class AudioEngine:
                     old, self._defaults = self._defaults, ids
                     if old is not None:
                         self._follow_defaults(out_changed=ids[0] != old[0], in_changed=ids[1] != old[1])
+                    if old is None or ids[1] != old[1]:
+                        self._check_default_mic()
             except Exception:
                 log.exception("audio device watch failed")
             try:
                 self._check_mic()
             except Exception:
                 log.exception("mic watchdog failed")
+
+    def _check_default_mic(self):
+        """Apps whose mic is 'Default' (Discord's out of the box) follow Windows' default recording device.
+        Something else (a game or launcher closing, the audio interface reconnecting) can switch that default
+        from the virtual cable back to the real mic, and Discord silently drops the virtual mic with it. Say
+        so: the fix is to pick 'CABLE Output' in Discord itself instead of 'Default'."""
+        name = default_capture_name(0)
+        prev, self._default_mic = getattr(self, "_default_mic", None), name
+        a = self.cfg.get("audio")
+        pt = a.get("passthrough_device") if a.get("passthrough_enabled") else ""
+        if prev is None or not pt or not name or name == prev:
+            return
+        if feeds_back(prev, pt) and not feeds_back(name, pt):
+            log.info("Windows' default mic changed from %s to %s (virtual mic is on)", prev, name)
+            self._notify("Virtual mic", f"Windows switched your default mic to '{name}', so apps set to 'Default' "
+                         "(like Discord) stopped using the virtual mic. In Discord pick 'CABLE Output' as your "
+                         "input device instead of 'Default' and this can't happen.", True)
 
     def _check_mic(self):
         """A mic stream can die without a word (driver reset, the interface's control app changing its
