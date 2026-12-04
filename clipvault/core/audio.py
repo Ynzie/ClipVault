@@ -408,6 +408,8 @@ class Source:
         self._fake_thread = None
         self._running = False
         self.error = ""
+        self.last_data = 0.0          # monotonic time of the last block from the device (the engine's watchdog)
+        self._fail_logged = 0.0
 
     # subscribers get processed int16 bytes
     def subscribe(self, maxlen: int = 2000) -> collections.deque:
@@ -443,6 +445,7 @@ class Source:
                                        frames_per_buffer=self.BLOCK, input=True,
                                        input_device_index=self.device.index,
                                        stream_callback=self._pa_callback)
+                self.last_data = time.monotonic()  # (a fresh stream gets the watchdog's full grace period)
                 self._stream.start_stream()
                 return True
             except Exception as e:  # device busy / unplugged
@@ -473,11 +476,25 @@ class Source:
         return self._running and self._open_stream()
 
     def _pa_callback(self, in_data, frame_count, time_info, status):
+        self.last_data = time.monotonic()
         try:
             self._ingest(np.frombuffer(in_data, dtype=np.int16).reshape(-1, self.in_channels))
         except Exception:
-            pass
+            # never silently: a chain that raises on every block is a mic that records nothing
+            now = time.monotonic()
+            if now - self._fail_logged > 30:
+                self._fail_logged = now
+                log.exception("%s audio processing failed", self.kind)
+            if self.denoise is not None:  # the newest stage: drop it rather than lose the mic
+                self.denoise = None
+                log.warning("noise suppression turned off for this session after an error")
         return (None, pyaudio.paContinue)
+
+    def stalled(self, secs: float) -> bool:
+        """Running, but the device stopped delivering audio (stream died, driver reset, device asleep)."""
+        if not self._running or self.device is None:
+            return False
+        return self._stream is None or time.monotonic() - self.last_data > secs
 
     def _fake_loop(self):  # test tone source for non-Windows dev/testing
         t0, n = time.time(), 0
@@ -688,20 +705,43 @@ class AudioEngine:
             time.sleep(2.0)
             try:
                 ids = default_endpoint_ids()
-                if ids is None or ids == self._defaults:
-                    continue
-                old, self._defaults = self._defaults, ids
-                if old is not None:
-                    self._follow_defaults(out_changed=ids[0] != old[0], in_changed=ids[1] != old[1])
+                if ids is not None and ids != self._defaults:
+                    old, self._defaults = self._defaults, ids
+                    if old is not None:
+                        self._follow_defaults(out_changed=ids[0] != old[0], in_changed=ids[1] != old[1])
             except Exception:
                 log.exception("audio device watch failed")
+            try:
+                self._check_mic()
+            except Exception:
+                log.exception("mic watchdog failed")
 
-    def _follow_defaults(self, out_changed: bool = True, in_changed: bool = True):
+    def _check_mic(self):
+        """A mic stream can die without a word (driver reset, the interface's control app changing its
+        sample rate, USB hiccup): no more callbacks, so the recording and the virtual mic get pure silence
+        until ClipVault restarts. Mics deliver blocks even in a silent room, so 4 s without one means it's
+        gone: reopen everything. (Not for PC audio: WASAPI loopback delivers nothing while nothing plays.)"""
+        mic = self.mic
+        if not mic or not mic.stalled(4.0):
+            self._mic_wait = 15.0
+            return
+        now = time.monotonic()
+        wait = getattr(self, "_mic_wait", 15.0)
+        if now - getattr(self, "_mic_reopened", 0.0) < wait:
+            return
+        self._mic_reopened = now
+        self._mic_wait = min(wait * 2, 300.0)  # still dead after a reopen (unplugged?): back off, don't spam
+        log.warning("microphone %s stopped delivering audio - reopening it",
+                    mic.device.name if mic.device else "?")
+        self._follow_defaults(force=True)
+
+    def _follow_defaults(self, out_changed: bool = True, in_changed: bool = True, force: bool = False):
         a = self.cfg.get("audio")
+        names = []
         with self._lock:
             follow_sys = bool(self.system) and not a.get("system_device") and out_changed
             follow_mic = bool(self.mic) and not a.get("mic_device") and in_changed
-            if not self._refs or not (follow_sys or follow_mic):
+            if not self._refs or not (follow_sys or follow_mic or force):
                 return
             # PortAudio has to be restarted to see the new default, which needs every stream closed
             mon = getattr(self, "_monitor", None)
@@ -719,7 +759,6 @@ class AudioEngine:
                 if s:
                     s._close_stream()
             _reset_pa()
-            names = []
             for s, wanted in ((self.system, a.get("system_device")), (self.mic, a.get("mic_device"))):
                 if not s:
                     continue
