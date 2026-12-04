@@ -999,11 +999,13 @@ class SettingsView(QWidget):
 
         # Noise suppression & PTT
         c = Card("Cleanup")
-        c.add_row("Noise suppression", "Removes steady background noise (fans, hum, PC whine) from the mic track.",
+        c.add_row("Noise suppression", "Removes steady background noise (fans, hum, PC whine) from your mic - in "
+                  "recordings and on the virtual mic. Give it a second of quiet to learn the room.",
                   toggle(self.cfg, "audio.noise_suppression"))
-        ns = SliderValue(-80, -20, a["noise_floor_db"], 1, "{:.0f} dB", 220)
-        ns.valueChanged.connect(lambda x: self.cfg.set("audio.noise_floor_db", int(x)))
-        c.add_row("Suppression strength", "Move right to remove more (too far can make your voice sound underwater).", ns)
+        ns = Segmented([("light", "Light"), ("medium", "Medium"), ("strong", "Strong")],
+                       a.get("noise_strength", "medium"))
+        ns.changed.connect(lambda k: self.cfg.set("audio.noise_strength", k))
+        c.add_row("Strength", "Stronger removes more noise; lighter keeps your voice most natural.", ns)
         c.add_row("Push to talk", "Mic is only recorded while the key is held.", toggle(self.cfg, "audio.push_to_talk"))
         ptt = HotkeyEdit(a.get("ptt_key", ""))
         ptt.changed.connect(lambda k: self.cfg.set("audio.ptt_key", k))
@@ -1183,15 +1185,8 @@ class SettingsView(QWidget):
 
         def work():
             audiomod.MicTest(mic, 5.0, out).run(progress=lambda f: prog.__setitem__("v", f))
-            # run the same noise suppression the recorder uses
-            a = self.cfg.get("audio")
-            final = out
-            if a.get("noise_suppression"):
-                final = str(app_data_dir() / "mictest_ns.wav")
-                ff.run([ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-i", out, "-af",
-                        f"afftdn=nf={int(a.get('noise_floor_db', -50))}:nr=18:tn=1", final], timeout=30)
-            prog["v"] = 2
-            prog["file"] = final
+            prog["v"] = 2  # (the test hears the processed mic: noise suppression included)
+            prog["file"] = out
 
         threading.Thread(target=work, daemon=True).start()
 

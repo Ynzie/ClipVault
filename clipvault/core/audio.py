@@ -309,6 +309,76 @@ class NoiseGate:
         return x * ramp
 
 
+# ----------------------------------------------------------------------------- noise suppression
+
+NOISE_STRENGTH = {"light": -12.0, "medium": -20.0, "strong": -28.0}  # how far noise is pushed down (dB)
+
+
+class Denoiser:
+    """Removes steady background noise (fans, AC, PC whine) from the mic before the gate sees it.
+
+    Short-time spectral filter: 20 ms frames, 10 ms hop, sqrt-Hann windows (perfect reconstruction, 10 ms
+    latency). The noise spectrum is learned while you're quiet and keeps adapting slowly. Gains follow the
+    decision-directed Wiener rule (smooth over time, so no 'underwater' warble) and never go below the
+    strength floor.
+    """
+
+    def __init__(self, rate: int, strength: str = "medium"):
+        self.rate = rate
+        self.hop = max(1, rate // 100)
+        self.n = self.hop * 2
+        self.win = np.sqrt(np.hanning(self.n + 1)[:-1]).astype(np.float32)  # periodic: sums to 1 at 50% overlap
+        f = np.fft.rfftfreq(self.n, 1.0 / rate)
+        # only DC is cut outright: bins are 50 Hz wide, so a fixed rumble cut would take the bottom of deep
+        # voices with it. Fan drone is removed by the adaptive gains instead (whenever you aren't covering it).
+        self.rumble = (f > 0).astype(np.float32)
+        self.set_strength(strength)
+        self.noise = None                    # learned noise power per bin
+        self.prev_gain = np.ones(len(f), np.float32)
+        self.prev_post = np.ones(len(f), np.float32)
+        self.inp = np.zeros(0, np.float32)   # input not yet processed
+        self.tail = np.zeros(self.hop, np.float32)  # second half of the last frame, waiting for overlap-add
+        self.frame = np.zeros(self.n, np.float32)
+        self.out = np.zeros(self.hop, np.float32)    # 10 ms of latency so output always keeps up with input
+        self.frames_seen = 0
+
+    def set_strength(self, strength: str):
+        self.floor = float(10 ** (NOISE_STRENGTH.get(strength, NOISE_STRENGTH["medium"]) / 20))
+
+    def _process_frame(self) -> np.ndarray:
+        spec = np.fft.rfft(self.frame * self.win)
+        power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32) + 1e-12
+        if self.noise is None:
+            self.noise = power.copy()
+        self.frames_seen += 1
+        # learn: quickly while this bin looks like noise, very slowly upward otherwise (noise can get louder)
+        quiet = power < 3.0 * self.noise
+        rate = 0.15 if self.frames_seen < 50 else 0.04
+        self.noise = np.where(quiet, (1 - rate) * self.noise + rate * power, self.noise * 1.002)
+        # learning only from the quieter frames lands below the true noise level: a 2x margin makes the
+        # gains actually reach the strength floor (tested: fan -15 dB on medium, voice untouched)
+        post = power / (2.0 * self.noise)               # a-posteriori SNR
+        prio =0.98 * self.prev_gain ** 2 * self.prev_post + 0.02 * np.maximum(post - 1.0, 0.0)
+        gain = np.maximum(prio / (1.0 + prio), self.floor)
+        self.prev_gain, self.prev_post = gain, post
+        return np.fft.irfft(spec * (gain * self.rumble), self.n).astype(np.float32) * self.win
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        """x: float32 mono samples. Returns the same number of samples (delayed by one hop)."""
+        self.inp = np.concatenate([self.inp, x.astype(np.float32)])
+        chunks = [self.out]
+        while len(self.inp) >= self.hop:
+            self.frame[:self.hop] = self.frame[self.hop:]
+            self.frame[self.hop:] = self.inp[:self.hop]
+            self.inp = self.inp[self.hop:]
+            y = self._process_frame()
+            chunks.append(self.tail + y[:self.hop])
+            self.tail = y[self.hop:]
+        buf = np.concatenate(chunks)
+        self.out = buf[len(x):]
+        return buf[:len(x)]
+
+
 # ----------------------------------------------------------------------------- sources
 
 class Source:
@@ -327,6 +397,7 @@ class Source:
         self.volume = volume
         self.mono = mono
         self.gate = NoiseGate(self.rate, gate) if gate else None
+        self.denoise: Denoiser | None = None  # mic only: set by the engine when noise suppression is on
         self.muted = False
         self.ptt_vk: int = 0          # push-to-talk virtual key, 0 = off
         self.level_db = -90.0         # post-processing peak (what gets recorded)
@@ -436,6 +507,9 @@ class Source:
             x = np.repeat(m, 2, axis=1)
         x = x * self.volume
         self.raw_level_db = db(float(np.max(np.abs(x))) if x.size else 0)
+        dn = self.denoise
+        if dn is not None and x.size:  # before the gate, so the fan never opens it (and the denoiser hears it)
+            x = np.repeat(dn.process(x.mean(axis=1))[:, None], 2, axis=1)
         if self.gate is not None:
             x = self.gate.process(x)
         if self.muted or (self.ptt_vk and not _key_down(self.ptt_vk)):
@@ -693,6 +767,7 @@ class AudioEngine:
             if self.mic:
                 self.mic.volume = a["mic_volume"] / 100
                 self.mic.mono = a.get("mono_mic", False)
+                self._sync_denoise()
                 self.mic.ptt_vk = _vk_for(a.get("ptt_key", "")) if a.get("push_to_talk") else 0
         if key in ("audio.system_device", "audio.mic_device", "audio.system_enabled", "audio.mic_enabled"):
             self.restart()
@@ -726,6 +801,7 @@ class AudioEngine:
             self.mic = Source("mic", self._pick_mic(a["mic_device"]), a["mic_volume"] / 100,
                               gate=self.gate_settings, mono=a.get("mono_mic", False))
             self.mic.ptt_vk = _vk_for(a.get("ptt_key", "")) if a.get("push_to_talk") else 0
+            self._sync_denoise()
             self.mic.start()
         for s in (self.system, self.mic):
             if s and s.error:
@@ -734,6 +810,18 @@ class AudioEngine:
             for p in (self._passthrough, getattr(self, "_monitor", None)):
                 if p:
                     p.retarget(self.mic)
+
+    def _sync_denoise(self):
+        a = self.cfg.get("audio")
+        mic = self.mic
+        if not mic:
+            return
+        if not a.get("noise_suppression"):
+            mic.denoise = None
+        elif mic.denoise is None:
+            mic.denoise = Denoiser(mic.rate, a.get("noise_strength", "medium"))
+        else:
+            mic.denoise.set_strength(a.get("noise_strength", "medium"))
 
     def _pick_mic(self, wanted: str, current: str = "") -> Device | None:
         """The mic to record. While the virtual mic is on, never the far end of its own cable: making

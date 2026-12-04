@@ -364,9 +364,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     for i, ai in enumerate(audio_inputs, start=1):
         args += ["-use_wallclock_as_timestamps", "1", "-itsoffset", f"{-t0 + sync:.6f}",
                  "-f", "s16le", "-ar", str(ai["rate"]), "-ac", "2", "-i", ai["pipe"]]
-        chain = "aresample=48000:async=1000:min_hard_comp=0.1"
-        if ai["kind"] == "mic" and a.get("noise_suppression"):
-            chain += f",afftdn=nf={int(a.get('noise_floor_db', -50))}:nr=18:tn=1"
+        chain = "aresample=48000:async=1000:min_hard_comp=0.1"  # (noise suppression happens on the mic itself)
         fc.append(f"[{i}:a]{chain},asplit=2[{ai['kind']}A][{ai['kind']}B]")
         labels.append(ai["kind"])
 

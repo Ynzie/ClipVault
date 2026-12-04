@@ -105,7 +105,8 @@ DEFAULTS: dict = {
         "mic_volume": 100,
         "separate_tracks": True,
         "noise_suppression": True,
-        "noise_floor_db": -50,   # afftdn noise floor (-80 .. -20)
+        "noise_floor_db": -50,   # (old afftdn setting, unused)
+        "noise_strength": "medium",  # light | medium | strong: how far steady noise is pushed down
         "push_to_talk": False,
         "ptt_key": "",
         "mono_mic": False,
