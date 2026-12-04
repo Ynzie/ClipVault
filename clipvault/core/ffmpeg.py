@@ -359,7 +359,11 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
 
     a = cfg.get("audio")
     sync = float(a.get("sync_offset_ms", 0)) / 1000.0
-    fc = [f"[0:v]{vchain}[v]"]
+    # The video gets its own filter graph (-filter:v), never a seat in the audio -filter_complex: one graph is
+    # one thread, and while amix waits for the next bit of audio from the pipes it stops pulling video. ddagrab
+    # then isn't read, and with dup_frames=0 the frames it would have grabbed are gone. Sharing the graph
+    # recorded 14-25 fps instead of 60 (worst with a game running uncapped).
+    fc = []
     labels = []
     for i, ai in enumerate(audio_inputs, start=1):
         args += ["-use_wallclock_as_timestamps", "1", "-itsoffset", f"{-t0 + sync:.6f}",
@@ -368,7 +372,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
         fc.append(f"[{i}:a]{chain},asplit=2[{ai['kind']}A][{ai['kind']}B]")
         labels.append(ai["kind"])
 
-    maps = ["-map", "[v]"]
+    maps = ["-map", "0:v", "-filter:v:0", vchain]
     titles = []
     if len(labels) == 2:
         fc.append(f"[{labels[0]}A][{labels[1]}A]amix=inputs=2:normalize=0:dropout_transition=0[mix]")
@@ -385,7 +389,9 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
         titles.append("Game / PC audio" if labels[0] == "system" else "Microphone")
         fc.append(f"[{labels[0]}B]anullsink")
 
-    args += ["-filter_complex", ";".join(fc)] + maps
+    if fc:
+        args += ["-filter_complex", ";".join(fc)]
+    args += maps
     args += video_encoder_args(vendor, enc, q, fps, ten_bit)
     if ten_bit:
         args += hdrmod.HDR10_ENCODER_FLAGS
