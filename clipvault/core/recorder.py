@@ -188,6 +188,12 @@ def _sig(run: "Run") -> str:
     return json.dumps(getattr(run.plan, "signature", None), default=list)
 
 
+def _screen_grab_failed(tail: str) -> bool:
+    """ffmpeg died because the Desktop Duplication grab itself failed (e.g. AcquireNextFrame 887a0026, access
+    lost while a game switches mode), not the encoder or filters: every capture path would fail the same way."""
+    return "Parsed_ddagrab" in tail or "Error opening input file ddagrab" in tail
+
+
 def _probe_duration(path: Path) -> float:
     try:
         r = ff.run([ff.ffprobe_path(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
@@ -230,6 +236,7 @@ class Recorder:
         self._want_running = False
         self._force_cpu_path = False
         self._fail_count = 0
+        self._grab_fails = 0
         self.last_error = ""
         self.status_line = ""
         self._jobs = 0
@@ -273,6 +280,11 @@ class Recorder:
             self._want_running = True
             if self.run is not None or self._launching:
                 return
+            # a fresh start (a new game): give the fast zero-copy path another chance. It may have been
+            # dropped over a failure that had nothing to do with it, and the slow path costs every game after.
+            self._force_cpu_path = False
+            self._fail_count = 0
+            self._grab_fails = 0
             self._launching = True
             self.state = "starting"
         self.events.emit("state", self.state)
@@ -604,6 +616,23 @@ class Recorder:
         self.events.emit("log", tail)
         if not self._want_running:
             return
+        if lived < 20 and _screen_grab_failed(tail):
+            # Windows took the screen away for a moment (a game switching mode or going fullscreen, a UAC
+            # prompt, the lock screen): every capture path needs the screen, so this says nothing about the
+            # zero-copy path or the long-recording format. Wait it out instead of downgrading either.
+            self._grab_fails = self._grab_fails + 1
+            if self._grab_fails >= 40:
+                self.state = "error"
+                self.events.emit("state", self.state)
+                self.events.emit("error", "Windows won't let ClipVault capture the screen. Open Settings → Advanced → "
+                                          "Diagnostics for the ffmpeg log.")
+                self._want_running = False
+                return
+            log.warning("screen capture unavailable for now (try %d) - retrying", self._grab_fails)
+            time.sleep(3)
+            self._relaunch()
+            return
+        self._grab_fails = 0
         if run.session_part is not None and lived < 20 and not run.frags and self.long is not None \
                 and not (lived < 6 and run.plan and run.plan.zero_copy and not self._force_cpu_path):
             # writing the long recording straight to its file doesn't work here: try the simpler format,
@@ -633,6 +662,9 @@ class Recorder:
             self._want_running = False
             return
         time.sleep(min(5, 0.5 * self._fail_count + 0.5))
+        self._relaunch()
+
+    def _relaunch(self):
         try:
             self._launch()
         except Exception as e:
