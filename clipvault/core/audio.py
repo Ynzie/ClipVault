@@ -150,16 +150,98 @@ def default_endpoint_ids() -> tuple[str, str] | None:
         return None
 
 
-def pick_device(kind: str, wanted: str) -> Device | None:
+def pick_device(kind: str, wanted: str, avoid=None, fallbacks=()) -> Device | None:
+    """wanted: a device name ("" = Windows' default). avoid(name) -> True for devices that must not be used
+    (skipped even when wanted or default); fallbacks: names to try, in order, when those were skipped."""
     devs = list_devices().get(kind, [])
-    if wanted:
-        for d in devs:
-            if d.name == wanted:
-                return d
-    for d in devs:
-        if d.is_default:
-            return d
+    if avoid is not None:
+        devs = [d for d in devs if not avoid(d.name)]
+    by_name = {d.name: d for d in devs}
+    if wanted in by_name:
+        return by_name[wanted]
+    default = next((d for d in devs if d.is_default), None)
+    if default:
+        return default
+    for name in fallbacks:
+        if name in by_name:
+            return by_name[name]
     return devs[0] if devs else None
+
+
+def default_capture_name(role: int = 2) -> str:
+    """Name of Windows' default recording device for a role (0 = default, 2 = default communications device).
+    Changing the default mic in Sound settings usually leaves the communications one on your real mic."""
+    if not IS_WIN:
+        return ""
+    try:
+        import ctypes
+        import uuid
+        from ctypes import POINTER, WINFUNCTYPE, byref, c_long, c_uint, c_void_p
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_ubyte * 16)]
+
+        class PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", GUID), ("pid", ctypes.c_ulong)]
+
+        class PROPVARIANT(ctypes.Structure):
+            _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort),
+                        ("r3", ctypes.c_ushort), ("val", c_void_p), ("pad", c_void_p)]
+
+        def guid(text):
+            return GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+        def method(obj, index, *argtypes):
+            vtbl = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0]
+            return WINFUNCTYPE(c_long, c_void_p, *argtypes)(vtbl[index])
+
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CoInitializeEx(None, 0)
+        ole32.CoCreateInstance.argtypes = [c_void_p, c_void_p, c_uint, c_void_p, POINTER(c_void_p)]
+        enum = c_void_p()
+        if ole32.CoCreateInstance(byref(guid("BCDE0395-E52F-467C-8E3D-C4579291692E")), None, 23,
+                                  byref(guid("A95664D2-9614-4F35-A746-DE8DB63617E6")), byref(enum)) < 0 or not enum:
+            return ""
+        held = [enum]
+        try:
+            dev = c_void_p()
+            if method(enum, 4, c_uint, c_uint, POINTER(c_void_p))(enum, 1, role, byref(dev)) < 0 or not dev:
+                return ""
+            held.append(dev)
+            store = c_void_p()
+            if method(dev, 4, c_uint, POINTER(c_void_p))(dev, 0, byref(store)) < 0 or not store:
+                return ""
+            held.append(store)
+            key = PROPERTYKEY(guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 14)  # PKEY_Device_FriendlyName
+            pv = PROPVARIANT()
+            if method(store, 5, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(store, byref(key), byref(pv)) < 0:
+                return ""
+            name = ctypes.wstring_at(pv.val) if pv.vt == 31 and pv.val else ""  # VT_LPWSTR
+            ole32.PropVariantClear(byref(pv))
+            return name
+        finally:
+            for o in reversed(held):
+                method(o, 2)(o)
+    except Exception:
+        return ""
+
+
+def _cable_family(name: str) -> str:
+    """'CABLE Output (VB-Audio Virtual Cable)' -> 'vb-audio virtual cable': the two ends of one virtual cable
+    (its playback 'Input' and recording 'Output') share the name in brackets."""
+    import re
+    m = re.search(r"\(([^()]*)\)\s*$", name or "")
+    return m.group(1).strip().lower() if m else ""
+
+
+def feeds_back(mic_name: str, passthrough_name: str) -> bool:
+    """Would recording from this mic hear our own virtual-mic output? (the far end of the same cable)"""
+    if not passthrough_name or not mic_name:
+        return False
+    fam = _cable_family(passthrough_name)
+    if fam:
+        return _cable_family(mic_name) == fam
+    return is_virtual_output(mic_name)
 
 
 # ----------------------------------------------------------------------------- gate
@@ -567,7 +649,8 @@ class AudioEngine:
             for s, wanted in ((self.system, a.get("system_device")), (self.mic, a.get("mic_device"))):
                 if not s:
                     continue
-                dev = pick_device("loopback" if s.kind == "system" else "mic", wanted)
+                dev = (pick_device("loopback", wanted) if s.kind == "system"
+                       else self._pick_mic(wanted, s.device.name if s.device else ""))
                 moved = dev is not None and (s.device is None or dev.name != s.device.name)
                 ok = s.rebind(dev if dev is not None else s.device)
                 if moved and ok:
@@ -640,7 +723,7 @@ class AudioEngine:
             self.system = Source("system", pick_device("loopback", a["system_device"]), a["system_volume"] / 100)
             self.system.start()
         if a["mic_enabled"]:
-            self.mic = Source("mic", pick_device("mic", a["mic_device"]), a["mic_volume"] / 100,
+            self.mic = Source("mic", self._pick_mic(a["mic_device"]), a["mic_volume"] / 100,
                               gate=self.gate_settings, mono=a.get("mono_mic", False))
             self.mic.ptt_vk = _vk_for(a.get("ptt_key", "")) if a.get("push_to_talk") else 0
             self.mic.start()
@@ -651,6 +734,30 @@ class AudioEngine:
             for p in (self._passthrough, getattr(self, "_monitor", None)):
                 if p:
                     p.retarget(self.mic)
+
+    def _pick_mic(self, wanted: str, current: str = "") -> Device | None:
+        """The mic to record. While the virtual mic is on, never the far end of its own cable: making
+        'CABLE Output' your Windows default mic (for Discord) would otherwise make ClipVault record its own
+        output - a loop with no real mic in it. Then it stays on the mic it had, else the last real mic you
+        used, else Windows' communications mic - and says which one, so a wrong guess is easy to fix."""
+        a = self.cfg.get("audio")
+        pt = a.get("passthrough_device") if a.get("passthrough_enabled") else ""
+        avoid = (lambda n: feeds_back(n, pt)) if pt else None
+        devs = list_devices().get("mic", [])
+        default = next((d.name for d in devs if d.is_default), "")
+        chose = wanted if wanted and any(d.name == wanted for d in devs) else default
+        if not (avoid and chose and avoid(chose)):
+            dev = pick_device("mic", wanted, avoid)
+            if dev and dev.name != a.get("last_real_mic"):
+                self.cfg.set("audio.last_real_mic", dev.name)  # your (or Windows') own choice: remember it
+            return dev
+        dev = pick_device("mic", "", avoid, (current, a.get("last_real_mic", ""), default_capture_name(2)))
+        if dev and dev.name != getattr(self, "_loop_notice", None):
+            self._loop_notice = dev.name
+            log.info("mic %s would record the virtual mic's own output; using %s", chose, dev.name)
+            self._notify("Microphone", f"'{chose}' is the virtual mic ClipVault sends to, so it records "
+                         f"'{dev.name}' instead. Wrong mic? Pick yours in Audio & Mic → Input device.")
+        return dev
 
     def _close(self):
         for s in (self.system, self.mic):
@@ -681,6 +788,8 @@ class AudioEngine:
             if not self._pt_holds_ref:
                 self._pt_holds_ref = True
                 self.acquire()
+            if self.mic and self.mic.device and feeds_back(self.mic.device.name, want):
+                self.restart()  # recording from this cable would loop: switch to the real mic first
             if not self.mic:
                 self.passthrough_status = "Microphone couldn't be opened"
                 self._notify("Virtual mic", self.passthrough_status, True)

@@ -101,6 +101,7 @@ DEFAULTS: dict = {
         "system_volume": 100,
         "mic_enabled": True,
         "mic_device": "",        # "" = default input
+        "last_real_mic": "",     # the real mic to keep using when the default input is our own virtual cable
         "mic_volume": 100,
         "separate_tracks": True,
         "noise_suppression": True,

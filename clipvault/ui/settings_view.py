@@ -917,7 +917,8 @@ class SettingsView(QWidget):
         # Mic
         c = Card("Microphone")
         c.add_row("Record microphone", "", toggle(self.cfg, "audio.mic_enabled"))
-        c.add_row("Input device", "", combo([("", "Default input")] + [(d.name, d.name) for d in devs["mic"]],
+        c.add_row("Input device", "With the virtual mic on, ClipVault always records your real mic, never the cable it sends to.",
+                  combo([("", "Default input")] + [(d.name, d.name) for d in devs["mic"]],
                                             a["mic_device"], lambda d: self.cfg.set("audio.mic_device", d), 280))
         mv = SliderValue(0, 300, a["mic_volume"], 1, "{:.0f}%", 220)
         mv.valueChanged.connect(lambda x: self.cfg.set("audio.mic_volume", int(x)))
