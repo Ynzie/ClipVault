@@ -419,9 +419,11 @@ class Source:
         return q
 
     def unsubscribe(self, q):
+        # By identity: deques compare by content, so `in`/`remove` would match ANY queue with the same
+        # contents - an empty recording queue unsubscribing took the (usually empty) virtual mic's queue
+        # instead, and the virtual mic went silent after every recording.
         with self._sub_lock:
-            if q in self._subs:
-                self._subs.remove(q)
+            self._subs = [s for s in self._subs if s is not q]
 
     def start(self):
         if self._running:
