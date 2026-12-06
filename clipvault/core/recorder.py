@@ -1139,15 +1139,30 @@ class Recorder:
             end = time.time()
             self.alerts.play("stop")
             hdr_mode = self.run.plan.hdr_mode if self.run and self.run.plan else None
+            relaunch = False
             if self.run is not None and self.run.session_part is not None:
                 self._kill_run()  # closes the file: this is the whole "save"
-                if (self._want_running if resume is None else resume):
+                log.info("long recording stopped (%s): file closed in %.1f s", reason or "manual", time.time() - end)
+                relaunch = bool(self._want_running if resume is None else resume) and not defer
+            self._save_marker(long, end, deferred=defer, reason=reason)
+        if relaunch:
+            # back to the rolling buffer - but after the save is under way and announced: starting capture again
+            # (a new GPU encoder while the game is still using the GPU) can take seconds, and used to hold up the
+            # "saved" notice and the session's finishing until it was done.
+            def resume_buffer():
+                t = time.time()
+                with self._lock:
+                    if (self.run is not None or self.long is not None or self._launching or self._stop.is_set()
+                            or not self._want_running):  # (stopped or quit in the meantime)
+                        return
                     try:
                         self._launch()
                     except Exception as e:
                         log.exception("couldn't restart the buffer")
                         self.last_error = str(e)
-            self._save_marker(long, end, deferred=defer, reason=reason)
+                        return
+                log.info("replay buffer back on %.1f s after the long recording stopped", time.time() - t)
+            threading.Thread(target=resume_buffer, daemon=True, name="ResumeBuffer").start()
         if defer:  # quitting for an update: the next start finishes it (see _finish_leftovers)
             log.info("quitting for an update: %s session finishes on the next start", long.game)
             self.events.emit("long_recording", False)
@@ -1170,6 +1185,8 @@ class Recorder:
             if self._defer_rest(self._marker(long), dict(info, end=end), parts):
                 return
             if items:
+                log.info("long recording saved %.1f s after stop: %s", time.time() - end,
+                         ", ".join(Path(i["path"]).name for i in items))
                 for cid in long.clip_ids:
                     self.library.update(cid, session_id=long.id)
                 items[0]["duration"] = end - long.start
