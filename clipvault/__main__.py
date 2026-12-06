@@ -6,6 +6,9 @@ import sys
 
 
 def main():
+    if "--cursor-lock" in sys.argv:  # the small helper that keeps the mouse on one monitor (core/cursorlock.py)
+        from .core.cursorlock import hook_main
+        sys.exit(hook_main(sys.argv))
     if sys.platform == "win32":
         import ctypes
         # (DPI awareness is left to Qt — forcing it here made Qt fall back to worse scaling)
