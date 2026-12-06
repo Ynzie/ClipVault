@@ -129,6 +129,7 @@ DEFAULTS: dict = {
         "long_recording": "Alt+F7",
         "bookmark": "F9",
         "screenshot": "F7",
+        "cursor_lock": "",  # lock the mouse to the monitor it's on (borderless games on multi-monitor)
     },
     "storage": {
         "folder": str(default_storage_dir()),

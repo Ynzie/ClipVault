@@ -260,7 +260,7 @@ QT_KEY_NAMES = {
     Qt.Key_Print: "PrintScreen", Qt.Key_Space: "Space", Qt.Key_Tab: "Tab", Qt.Key_CapsLock: "CapsLock",
     Qt.Key_QuoteLeft: "`", Qt.Key_Minus: "-", Qt.Key_Equal: "=", Qt.Key_BracketLeft: "[", Qt.Key_BracketRight: "]",
     Qt.Key_Semicolon: ";", Qt.Key_Apostrophe: "'", Qt.Key_Comma: ",", Qt.Key_Period: ".", Qt.Key_Slash: "/",
-    Qt.Key_Backslash: "\\",
+    Qt.Key_Backslash: "\\", Qt.Key_Return: "Enter", Qt.Key_Enter: "Enter",
 }
 
 

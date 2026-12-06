@@ -515,7 +515,8 @@ class SettingsView(QWidget):
                 ("clip_alt", "Save long clip", "A second clip key with its own length."),
                 ("long_recording", "Start / stop long recording", "Records the whole session; clips you take are linked to it."),
                 ("bookmark", "Bookmark", "Mark a moment during a long recording (makes a clip if none is running)."),
-                ("screenshot", "Screenshot", "Instant screenshot of your game (HDR-fixed).")]
+                ("screenshot", "Screenshot", "Instant screenshot of your game (HDR-fixed)."),
+                ("cursor_lock", "Lock cursor to monitor", "Keeps the mouse on the monitor it's on (for borderless games). Press again to unlock.")]
         for key, title, desc in rows:
             e = HotkeyEdit(self.cfg.get(f"hotkeys.{key}"))
             e.changed.connect(lambda combo, key=key: self.cfg.set(f"hotkeys.{key}", combo))

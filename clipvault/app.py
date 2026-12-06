@@ -34,6 +34,8 @@ class Controller(QObject):
         self.recorder = Recorder(self.cfg, self.library, self.audio, self.alerts, self.events)
         self.games = GameWatcher(self.cfg, self._on_game)
         self.hotkeys = HotkeyManager(self.cfg.get("hotkeys"), self._on_hotkey)
+        from .core.cursorlock import CursorLock
+        self.cursor_lock = CursorLock()
         from .core.controller import PadShortcuts
         self.pad = PadShortcuts(self.cfg, self._on_hotkey)  # controller combos run the same actions as the keys
         self.cfg.on_change(self._on_cfg)
@@ -71,6 +73,7 @@ class Controller(QObject):
         self.games.stop()
         self.hotkeys.stop()
         self.pad.stop()
+        self.cursor_lock.unlock()
         self.recorder.shutdown()
         try:  # close the mic / virtual mic / monitor streams cleanly
             self.audio.stop_monitor()
@@ -157,6 +160,8 @@ class Controller(QObject):
             rec.bookmark()
         elif name == "screenshot":
             rec.screenshot()
+        elif name == "cursor_lock":
+            self.events.emit("toast", ("Cursor lock", self.cursor_lock.toggle()))
 
     def _held_long(self, combo: str, hold: float = 0.8) -> bool:
         if sys.platform != "win32":
