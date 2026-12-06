@@ -233,6 +233,7 @@ class Recorder:
         self.pins: dict[str, float] = {}   # id -> abs time to keep segments from
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._defer = threading.Event()  # quitting for an update: leave slow session tidying to the next start
         self._want_running = False
         self._force_cpu_path = False
         self._fail_count = 0
@@ -344,11 +345,15 @@ class Recorder:
                     self._jobs -= 1
         threading.Thread(target=wrap, daemon=True).start()
 
-    def shutdown(self, wait: float | None = None):
+    def shutdown(self, wait: float | None = None, defer: bool = False):
         """Finish everything in progress. Waits for clip/session exports (no timeout by default —
-        a multi-hour session on a slow drive must not be cut off and its buffer deleted)."""
+        a multi-hour session on a slow drive must not be cut off and its buffer deleted).
+        defer (restarting for an update): don't sit through tidying a long session (can take half an hour on a
+        slow drive) - stop it where it is and let the next start finish it, like it finishes a crash's leftovers."""
+        if defer:
+            self._defer.set()
         if self.long:
-            self.stop_long_recording(resume=False)
+            self.stop_long_recording(resume=False, defer=defer)
         deadline = time.time() + wait if wait else None
         while self._jobs and (deadline is None or time.time() < deadline):
             time.sleep(0.2)
@@ -863,9 +868,9 @@ class Recorder:
             part.unlink(missing_ok=True)
         return False
 
-    @staticmethod
-    def _run_watched(args: list[str], growing: Path) -> tuple[bool, str]:
-        """Run an export with no overall time limit - only give up if the output file stops growing."""
+    def _run_watched(self, args: list[str], growing: Path, abortable: bool = False) -> tuple[bool, str]:
+        """Run an export with no overall time limit - only give up if the output file stops growing.
+        abortable: stop when ClipVault quits for an update (the job is finished on the next start)."""
         proc = ff.popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                         text=True, errors="replace")
         err: deque = deque(maxlen=60)
@@ -878,6 +883,11 @@ class Recorder:
                 cur = growing.stat().st_size
             except OSError:
                 cur = -1
+            if abortable and self._defer.is_set():
+                proc.kill()
+                proc.wait()
+                reader.join(2)
+                return False, "deferred to the next start"
             if cur != size:
                 size, moved = cur, time.time()
             elif time.time() - moved > EXPORT_STALL_S:
@@ -903,14 +913,35 @@ class Recorder:
     def _marker(self, long: LongRecording) -> Path:
         return self.buffer_root / f"session_{long.id}.json"
 
-    def _save_marker(self, long: LongRecording, end: float | None = None):
-        """On disk while a long recording isn't safely in the library yet (see _find_leftovers)."""
+    def _save_marker(self, long: LongRecording, end: float | None = None, deferred: bool = False, reason: str = ""):
+        """On disk while a long recording isn't safely in the library yet (see _find_leftovers). Once it has
+        ended (end given), each part says whether ffmpeg closed it properly, so recovery only remuxes the rest."""
         try:
             _write_json(self._marker(long), {
                 "id": long.id, "start": long.start, "game": long.game, "end": end, "bookmarks": long.bookmarks,
-                "parts": [{"part": str(r.session_part), "abs0": r.abs0} for r in long.parts]})
+                "deferred": deferred, "ended_by": reason,
+                "parts": [{"part": str(r.session_part), "abs0": r.abs0,
+                           "clean": bool(end is not None and r.clean and not r.tidy)} for r in long.parts]})
         except OSError:
             log.exception("couldn't write session marker")
+
+    def _defer_rest(self, marker: Path, info: dict, parts: list[dict]) -> bool:
+        """Quitting for an update cut finishing short: write down the parts still to do (next start does them)."""
+        rest = [p for p in parts if p["part"].exists()]
+        if not (self._defer.is_set() and rest):
+            return False
+        first_done = not parts[0]["part"].exists()  # (bookmarks belong to the first file)
+        try:
+            _write_json(marker, {
+                "id": info["id"], "start": info["start"], "game": info["game"], "end": info.get("end"),
+                "bookmarks": [] if first_done else info.get("bookmarks") or [], "deferred": True,
+                "ended_by": info.get("ended_by", ""), "hdr": info.get("hdr"),
+                "parts": [{"part": str(p["part"]), "abs0": p.get("abs0"), "clean": bool(p.get("clean")),
+                           "final": p.get("final")} for p in rest]})
+        except OSError:
+            log.exception("couldn't write session marker")
+        log.info("quitting for an update: %d part(s) of %s finish on the next start", len(rest), info["game"])
+        return True
 
     def _finish_session(self, info: dict, parts: list[dict], out: Path, recovered: bool = False) -> list[dict]:
         """Turn the file(s) capture wrote into library items. parts: [{'part': Path, 'clean': bool, 'abs0': float}]"""
@@ -926,13 +957,22 @@ class Recorder:
         items = []
         finals = [out] if len(good) == 1 else [out.with_name(f"{out.stem} (part {i}){out.suffix}")
                                                 for i in range(1, len(good) + 1)]
+        if good and all(p.get("final") for p in good):  # finishing what an update restart left: keep its names
+            finals = [Path(p["final"]) for p in good]
+        for p, final in zip(good, finals):
+            p["final"] = str(final)
         for i, (p, final) in enumerate(zip(good, finals)):
             done = False
+            if not p.get("clean") and self._defer.is_set():
+                break  # quitting for an update: the next start tidies the rest
             if not p.get("clean"):
                 # capture was cut off (crash, power loss): the file plays, but tidy it into a normal MP4
                 fix = final.with_name(final.name + ".fix.part")
                 ok, err = self._run_watched([ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-i", str(p["part"]),
-                                             "-map", "0", "-c", "copy", "-f", "mp4", str(fix)], fix)
+                                             "-map", "0", "-c", "copy", "-f", "mp4", str(fix)], fix, abortable=True)
+                if not ok and self._defer.is_set():
+                    fix.unlink(missing_ok=True)
+                    break
                 if ok and fix.exists() and fix.stat().st_size > 100_000 and _move(fix, final, 20):
                     p["part"].unlink(missing_ok=True)
                     done = True
@@ -960,7 +1000,8 @@ class Recorder:
         for m in sorted(self.buffer_root.glob("session_*.json")):
             try:
                 info = json.loads(m.read_text("utf-8"))
-                parts = [{"part": Path(p["part"]), "clean": False, "abs0": p.get("abs0")} for p in info.get("parts", [])]
+                parts = [{"part": Path(p["part"]), "clean": bool(p.get("clean")), "abs0": p.get("abs0"),
+                          "final": p.get("final")} for p in info.get("parts", [])]
             except (OSError, ValueError, KeyError, TypeError):
                 info, parts = None, []
             parts = [p for p in parts if p["part"].exists()]
@@ -985,16 +1026,21 @@ class Recorder:
                 pass
         for marker, info, parts in sessions:
             game = info.get("game") or "Desktop"
-            out = self._name("session", game, ".mp4", when=info.get("start"), note=" (recovered)")
+            deferred = bool(info.get("deferred"))  # saved after an update restart, not a crash
+            out = self._name("session", game, ".mp4", when=info.get("start"), note="" if deferred else " (recovered)")
             try:
-                items = self._finish_session(dict(info, game=game), parts, out, recovered=True)
+                items = self._finish_session(dict(info, game=game), parts, out, recovered=not deferred)
             finally:
                 with self._jobs_lock:
                     self._reserved.discard(str(out))
+            if self._defer_rest(marker, dict(info, game=game), parts):
+                continue
             if items:
                 marker.unlink(missing_ok=True)
-                self.events.emit("toast", ("Long recording recovered", f"{game} · {items[0]['path'] and Path(items[0]['path']).name}"))
-                log.info("recovered long recording: %s", ", ".join(Path(i["path"]).name for i in items))
+                self.events.emit("toast", ("Long recording saved" if deferred else "Long recording recovered",
+                                           f"{game} · {items[0]['path'] and Path(items[0]['path']).name}"))
+                log.info("%s long recording: %s", "finished" if deferred else "recovered",
+                         ", ".join(Path(i["path"]).name for i in items))
 
     def _overlay(self, kind: str, title: str, sub: str = ""):
         """In-game pop-up (shown by the UI on the monitor being recorded)."""
@@ -1084,7 +1130,7 @@ class Recorder:
         self.events.emit("long_recording", True)
         self.events.emit("toast", ("Long recording started", long.game))
 
-    def stop_long_recording(self, reason: str = "", resume: bool | None = None):
+    def stop_long_recording(self, reason: str = "", resume: bool | None = None, defer: bool = False):
         """resume: go back to the rolling buffer afterwards (default: yes if capture is meant to stay on)."""
         with self._lock:
             long, self.long = self.long, None
@@ -1101,7 +1147,11 @@ class Recorder:
                     except Exception as e:
                         log.exception("couldn't restart the buffer")
                         self.last_error = str(e)
-            self._save_marker(long, end)
+            self._save_marker(long, end, deferred=defer, reason=reason)
+        if defer:  # quitting for an update: the next start finishes it (see _finish_leftovers)
+            log.info("quitting for an update: %s session finishes on the next start", long.game)
+            self.events.emit("long_recording", False)
+            return
         if reason != "split":
             self._overlay("stop", "Long recording saved", f"{_fmt(end - long.start)} · {long.game}")
         else:
@@ -1117,6 +1167,8 @@ class Recorder:
             finally:
                 with self._jobs_lock:
                     self._reserved.discard(str(long.out))
+            if self._defer_rest(self._marker(long), dict(info, end=end), parts):
+                return
             if items:
                 for cid in long.clip_ids:
                     self.library.update(cid, session_id=long.id)

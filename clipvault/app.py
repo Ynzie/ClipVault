@@ -69,12 +69,12 @@ class Controller(QObject):
         if self.cfg.get("recording.mode") == "always":
             self.recorder.start()
 
-    def shutdown(self):
+    def shutdown(self, defer: bool = False):
         self.games.stop()
         self.hotkeys.stop()
         self.pad.stop()
         self.cursor_lock.unlock()
-        self.recorder.shutdown()
+        self.recorder.shutdown(defer=defer)  # defer: quitting for an update (the next start finishes sessions)
         try:  # close the mic / virtual mic / monitor streams cleanly
             self.audio.stop_monitor()
             if self.audio._passthrough:

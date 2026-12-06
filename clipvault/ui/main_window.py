@@ -653,14 +653,16 @@ class MainWindow(QMainWindow):
         self._quitting = True
         if self._overlay is not None:
             self._overlay.close()
+        relaunch = getattr(self, "_relaunch", False)
         busy = self.ctl.recorder.long or self.ctl.recorder.busy()
         if busy:
-            self.tray.showMessage("ClipVault", "Saving your recording before closing…", QSystemTrayIcon.Information, 4000)
+            self.tray.showMessage("ClipVault", "Restarting — your recording finishes saving after the update" if relaunch
+                                  else "Saving your recording before closing…", QSystemTrayIcon.Information, 4000)
         self.editor.shutdown()
         self.hide()
         import threading
         done = threading.Event()
-        threading.Thread(target=lambda: (self.ctl.shutdown(), done.set()), daemon=True).start()
+        threading.Thread(target=lambda: (self.ctl.shutdown(defer=relaunch), done.set()), daemon=True).start()
 
         def poll():
             if done.is_set():
