@@ -327,6 +327,12 @@ class HotkeyEdit(QPushButton):
                 self.setText(f"{name or 'That key'} isn't supported")
                 QTimer.singleShot(1500, lambda: self.setText(self.combo or "Not set"))
                 return
+            from ..core.hotkeys import is_typing_key
+            if not mods and is_typing_key(name):
+                self.setChecked(False)
+                self.setText(f"Add Ctrl, Alt or Shift to {name}")
+                QTimer.singleShot(2000, lambda: self.setText(self.combo or "Not set"))
+                return
             self.combo = "+".join(mods + [name])
         self.setChecked(False)
         self.changed.emit(self.combo)

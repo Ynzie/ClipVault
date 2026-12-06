@@ -517,9 +517,11 @@ class SettingsView(QWidget):
                 ("bookmark", "Bookmark", "Mark a moment during a long recording (makes a clip if none is running)."),
                 ("screenshot", "Screenshot", "Instant screenshot of your game (HDR-fixed)."),
                 ("cursor_lock", "Lock cursor to monitor", "Keeps the mouse on the monitor it's on (for borderless games). Press again to unlock.")]
+        self._hk_titles = {key: title for key, title, _ in rows}
         for key, title, desc in rows:
             e = HotkeyEdit(self.cfg.get(f"hotkeys.{key}"))
-            e.changed.connect(lambda combo, key=key: self.cfg.set(f"hotkeys.{key}", combo))
+            e.changed.connect(lambda combo, key=key: (self.cfg.set(f"hotkeys.{key}", combo),
+                                                      QTimer.singleShot(800, self._hk_check)))
             c.add_row(title, desc, e)
         c.add_row("Long clip length", "", combo([(60, "1 minute"), (120, "2 minutes"), (300, "5 minutes"), (600, "10 minutes")],
                   self.cfg.get("recording.clip_alt_seconds"), lambda d: (self.cfg.set("recording.clip_alt_seconds", d),
@@ -596,9 +598,19 @@ class SettingsView(QWidget):
         pad.capture(done)
 
     def _hk_check(self):
+        from ..core.hotkeys import is_typing_key
+        hk = self.cfg.get("hotkeys")
         f = getattr(self.ctl.hotkeys, "failed", [])
-        self.hk_warn.setText(f"⚠ Couldn't register: {', '.join(f)} — another app (Medal, Discord, GeForce/AMD overlay) "
-                             "is probably using that key." if f else "")
+        titles = getattr(self, "_hk_titles", {})
+        bare = [titles.get(n, n) for n in f if is_typing_key(hk.get(n, ""))]
+        taken = [f"{titles.get(n, n)} ({hk.get(n, '')})" for n in f if not is_typing_key(hk.get(n, ""))]
+        msg = []
+        if taken:
+            msg.append(f"⚠ Couldn't register: {', '.join(taken)} — another app (Dual Monitor Tools, Medal, Discord, "
+                       "GeForce/AMD overlay) is probably using that key.")
+        if bare:
+            msg.append(f"⚠ Not active: {', '.join(bare)} — a key you type with needs Ctrl, Alt or Shift.")
+        self.hk_warn.setText("\n".join(msg))
 
     # ================================================================== Quality
     def _quality(self):

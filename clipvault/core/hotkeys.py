@@ -10,6 +10,15 @@ IS_WIN = sys.platform == "win32"
 MODS = {"alt": 0x1, "ctrl": 0x2, "control": 0x2, "shift": 0x4, "win": 0x8}
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY, WM_APP_RELOAD, WM_QUIT = 0x0312, 0x8001, 0x0012
+# keys used for typing: bound with no modifier they'd be swallowed system-wide (Enter would stop working everywhere)
+TYPING_VKS = ({0x0D, 0x20, 0x09} | set(range(0x30, 0x3A)) | set(range(0x41, 0x5B))
+              | set(range(0xBA, 0xC1)) | set(range(0xDB, 0xDF)))
+
+
+def is_typing_key(combo: str) -> bool:
+    """A typing key with no Ctrl/Alt/Shift (e.g. 'Enter', 'A'): never registered as a global hotkey."""
+    p = parse(combo)
+    return bool(p) and p[0] == 0 and p[1] in TYPING_VKS
 
 
 def parse(combo: str) -> tuple[int, int] | None:
@@ -81,6 +90,9 @@ class HotkeyManager(threading.Thread):
                     continue
                 if p[1] in (0x05, 0x06):
                     mouse.append((name, p[0], p[1]))
+                    continue
+                if p[0] == 0 and p[1] in TYPING_VKS:
+                    self.failed.append(name)  # (would break typing everywhere)
                     continue
                 if user32.RegisterHotKey(None, n, p[0] | MOD_NOREPEAT, p[1]):
                     ids[n] = name
