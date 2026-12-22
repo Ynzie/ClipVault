@@ -2,9 +2,10 @@
 input-sensitivity gate, live meters, calibration, mic test and virtual-mic passthrough.
 
 Audio is captured in Python (PyAudioWPatch) and streamed to ffmpeg through named
-pipes as raw s16le.  A wall-clock pump pads silence whenever the device goes quiet
-(WASAPI loopback delivers nothing while nothing is playing), so ffmpeg's audio and
-video never drift apart.
+pipes as raw s16le.  Every block is placed on the recording's timeline by when it was
+captured (see Timeline): silence is only added where the device really delivered none
+(WASAPI loopback delivers nothing while nothing is playing), and audio that merely
+arrives late on a busy PC is kept whole.
 """
 from __future__ import annotations
 
@@ -150,6 +151,58 @@ def default_endpoint_ids() -> tuple[str, str] | None:
         return None
 
 
+def active_endpoint_ids() -> frozenset | None:
+    """Ids of every playback/recording device that's plugged in right now. None if it can't be read."""
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        import uuid
+        from ctypes import POINTER, WINFUNCTYPE, byref, c_long, c_uint, c_void_p
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_ubyte * 16)]
+
+        def guid(text):
+            return GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+        def method(obj, index, *argtypes):
+            vtbl = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0]
+            return WINFUNCTYPE(c_long, c_void_p, *argtypes)(vtbl[index])
+
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CoInitializeEx(None, 0)
+        ole32.CoCreateInstance.argtypes = [c_void_p, c_void_p, c_uint, c_void_p, POINTER(c_void_p)]
+        ole32.CoTaskMemFree.argtypes = [c_void_p]
+        enum = c_void_p()
+        if ole32.CoCreateInstance(byref(guid("BCDE0395-E52F-467C-8E3D-C4579291692E")), None, 23,
+                                  byref(guid("A95664D2-9614-4F35-A746-DE8DB63617E6")), byref(enum)) < 0 or not enum:
+            return None
+        held, ids = [enum], set()
+        try:
+            devs = c_void_p()  # EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)
+            if method(enum, 3, c_uint, c_uint, POINTER(c_void_p))(enum, 2, 1, byref(devs)) < 0 or not devs:
+                return None
+            held.append(devs)
+            n = c_uint()
+            if method(devs, 3, POINTER(c_uint))(devs, byref(n)) < 0:
+                return None
+            for i in range(n.value):
+                dev, text = c_void_p(), c_void_p()
+                if method(devs, 4, c_uint, POINTER(c_void_p))(devs, i, byref(dev)) < 0 or not dev:
+                    continue
+                held.append(dev)
+                if method(dev, 5, POINTER(c_void_p))(dev, byref(text)) >= 0 and text:
+                    ids.add(ctypes.wstring_at(text.value))
+                    ole32.CoTaskMemFree(text)
+        finally:
+            for o in reversed(held):
+                method(o, 2)(o)
+        return frozenset(ids)
+    except Exception:
+        return None
+
+
 def pick_device(kind: str, wanted: str, avoid=None, fallbacks=()) -> Device | None:
     """wanted: a device name ("" = Windows' default). avoid(name) -> True for devices that must not be used
     (skipped even when wanted or default); fallbacks: names to try, in order, when those were skipped."""
@@ -260,6 +313,8 @@ class GateSettings:
 class NoiseGate:
     """Envelope-follower gate with hold + smooth gain ramps (no clicks)."""
 
+    HYSTERESIS_DB = 6.0
+
     def __init__(self, rate: int, s: GateSettings):
         self.rate, self.s = rate, s
         self.gain = 0.0
@@ -290,9 +345,12 @@ class NoiseGate:
         if level < self.noise_floor_db:
             self.noise_floor_db = 0.7 * self.noise_floor_db + 0.3 * level
         else:
-            self.noise_floor_db += min(level - self.noise_floor_db, 0.05)
+            # barely at all while you're talking: a long shout isn't the room getting louder, and used to lift
+            # the line above your own voice within a few seconds
+            self.noise_floor_db += min(level - self.noise_floor_db, 0.002 if self.is_open else 0.05)
         thr = self.effective_threshold()
-        if level >= thr:
+        # once open it stays open until clearly below the line: a voice hovering around it isn't chopped up
+        if level >= (thr - self.HYSTERESIS_DB if self.is_open else thr):
             self.hold_left = int(self.s.hold_ms * self.rate / 1000)
             target = 1.0
         elif self.hold_left > 0:
@@ -348,6 +406,8 @@ class Denoiser:
     def _process_frame(self) -> np.ndarray:
         spec = np.fft.rfft(self.frame * self.win)
         power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32) + 1e-12
+        if not self.frame.any():  # pure zeros = the mic is muted, not a quiet room: keep what was learned
+            return np.zeros(self.n, np.float32)
         if self.noise is None:
             self.noise = power.copy()
         self.frames_seen += 1
@@ -358,7 +418,7 @@ class Denoiser:
         # learning only from the quieter frames lands below the true noise level: a 2x margin makes the
         # gains actually reach the strength floor (tested: fan -15 dB on medium, voice untouched)
         post = power / (2.0 * self.noise)               # a-posteriori SNR
-        prio =0.98 * self.prev_gain ** 2 * self.prev_post + 0.02 * np.maximum(post - 1.0, 0.0)
+        prio = 0.98 * self.prev_gain ** 2 * self.prev_post + 0.02 * np.maximum(post - 1.0, 0.0)
         gain = np.maximum(prio / (1.0 + prio), self.floor)
         self.prev_gain, self.prev_post = gain, post
         return np.fft.irfft(spec * (gain * self.rumble), self.n).astype(np.float32) * self.win
@@ -387,11 +447,12 @@ class Source:
     BLOCK = 480  # 10 ms @ 48k
 
     def __init__(self, kind: str, device: Device | None, volume: float = 1.0,
-                 gate: GateSettings | None = None, mono: bool = False):
+                 gate: GateSettings | None = None, mono: bool = False, rate: int = 0):
         self.kind = kind
         self.device = device
-        self.rate = device.rate if device else 48000          # what subscribers get - fixed for the source's life
-        self.dev_rate = self.rate                             # what the device delivers (differs after a device switch)
+        self.dev_rate = device.rate if device else 48000      # what the device delivers (differs after a device switch)
+        self.rate = rate or self.dev_rate                     # what subscribers get - fixed for the source's life
+        self._resampler: Resampler | None = None
         self.in_channels = device.channels if device else 2
         self.channels = 2
         self.volume = volume
@@ -402,28 +463,38 @@ class Source:
         self.ptt_vk: int = 0          # push-to-talk virtual key, 0 = off
         self.level_db = -90.0         # post-processing peak (what gets recorded)
         self.raw_level_db = -90.0     # pre-gate level (what the mic actually hears)
-        self._subs: list[collections.deque] = []
+        self._subs: list[tuple[collections.deque, bool]] = []  # (queue, wants arrival times)
         self._sub_lock = threading.Lock()
         self._stream = None
         self._fake_thread = None
         self._running = False
         self.error = ""
         self.last_data = 0.0          # monotonic time of the last block from the device (the engine's watchdog)
+        self.blocks = 0               # blocks delivered since the stream was (re)opened
+        self.overflows = 0            # times Windows threw audio away because we didn't collect it in time
+        self._overflow_logged = 0.0
         self._fail_logged = 0.0
 
-    # subscribers get processed int16 bytes
-    def subscribe(self, maxlen: int = 2000) -> collections.deque:
+    # subscribers get processed int16 bytes (stamped: (time it arrived, bytes))
+    def subscribe(self, maxlen: int = 2000, stamped: bool = False) -> collections.deque:
         q: collections.deque = collections.deque(maxlen=maxlen)
         with self._sub_lock:
-            self._subs.append(q)
+            self._subs.append((q, stamped))
         return q
+
+    def take_over(self, old: "Source"):
+        """Everything listening to `old` (a running recording) listens to this source from now on."""
+        with old._sub_lock:
+            subs, old._subs = old._subs, []
+        with self._sub_lock:
+            self._subs += subs
 
     def unsubscribe(self, q):
         # By identity: deques compare by content, so `in`/`remove` would match ANY queue with the same
         # contents - an empty recording queue unsubscribing took the (usually empty) virtual mic's queue
         # instead, and the virtual mic went silent after every recording.
         with self._sub_lock:
-            self._subs = [s for s in self._subs if s is not q]
+            self._subs = [s for s in self._subs if s[0] is not q]
 
     def start(self):
         if self._running:
@@ -448,6 +519,7 @@ class Source:
                                        input_device_index=self.device.index,
                                        stream_callback=self._pa_callback)
                 self.last_data = time.monotonic()  # (a fresh stream gets the watchdog's full grace period)
+                self.blocks = 0
                 self._stream.start_stream()
                 return True
             except Exception as e:  # device busy / unplugged
@@ -479,6 +551,13 @@ class Source:
 
     def _pa_callback(self, in_data, frame_count, time_info, status):
         self.last_data = time.monotonic()
+        self.blocks += 1
+        if status and status & getattr(pyaudio, "paInputOverflow", 2):
+            self.overflows += 1
+            if self.last_data - self._overflow_logged > 60:
+                self._overflow_logged = self.last_data
+                log.warning("%s: Windows dropped audio because the PC was too busy (%d times so far)",
+                            self.kind, self.overflows)
         try:
             self._ingest(np.frombuffer(in_data, dtype=np.int16).reshape(-1, self.in_channels))
         except Exception:
@@ -498,6 +577,16 @@ class Source:
             return False
         return self._stream is None or time.monotonic() - self.last_data > secs
 
+    def dead(self) -> bool:
+        """Running, but the stream is gone: it never opened, or Windows ended it (output format changed, driver
+        reset). Unlike stalled(), a PC that's simply playing nothing doesn't count."""
+        if not self._running or self.device is None or self._fake_thread is not None:
+            return False
+        try:
+            return self._stream is None or not self._stream.is_active()
+        except Exception:
+            return True
+
     def _fake_loop(self):  # test tone source for non-Windows dev/testing
         t0, n = time.time(), 0
         freq = 440 if self.kind == "system" else 220
@@ -513,8 +602,11 @@ class Source:
                 time.sleep(delay)
 
     def _ingest(self, pcm: np.ndarray):
+        arrived = time.time()
         if self.dev_rate != self.rate and pcm.shape[0]:
-            pcm = resample(pcm, self.dev_rate, self.rate)
+            if self._resampler is None or self._resampler.rates != (self.dev_rate, self.rate, pcm.shape[1]):
+                self._resampler = Resampler(self.dev_rate, self.rate, pcm.shape[1])
+            pcm = self._resampler.process(pcm)
         x = pcm.astype(np.float32) / 32768.0
         # channel fold to stereo
         if x.shape[1] == 1:
@@ -537,8 +629,8 @@ class Source:
         self.level_db = db(float(np.max(np.abs(x))) if x.size else 0)
         data = (x * 32767).astype(np.int16).tobytes()
         with self._sub_lock:
-            for q in self._subs:
-                q.append(data)
+            for q, stamped in self._subs:
+                q.append((arrived, data) if stamped else data)
 
 
 def _key_down(vk: int) -> bool:
@@ -560,20 +652,107 @@ def ctypes_user32():
 
 # ----------------------------------------------------------------------------- pipes to ffmpeg
 
-class PipeFeeder(threading.Thread):
-    """Serves one source to ffmpeg through a named pipe (Windows) or FIFO (POSIX).
+class Timeline:
+    """Puts captured blocks where they belong on the recording's clock, as one unbroken stream of samples.
 
-    Keeps the byte stream locked to the wall clock: pads silence when the device is
-    quiet, drops backlog if it builds up, so the audio track never drifts.
+    ffmpeg counts samples to know what time it is, so the number of samples sent has to follow the clock:
+      * the device delivers nothing (a PC playing no sound): fill in silence
+      * blocks arrive late but complete (a busy PC): just pass them on. How late the *least* late block of the
+        last seconds was is the true offset; anything above that is only delay, and says nothing about gaps
+      * the sound card's clock runs a bit fast or slow: stretch by a sample here and there, never a gap or a cut
     """
+    GAP = 0.1        # s of missing (or surplus) audio before it's treated as real rather than drift
+    WAIT = 0.04      # s to wait for the rest of a late burst before deciding that audio is missing
+    GRACE = 0.2      # s without a block before a device that was delivering counts as silent
+    LAG = 0.05       # s behind the clock while filling in silence
+    DRIFT = 0.02     # s of offset at which stretching starts
 
-    def __init__(self, source: Source, name: str):
+    def __init__(self, rate: int, start: float):
+        self.rate, self.start = rate, start      # start: clock time of the first sample
+        self.sent = 0                            # frames handed out
+        self.pending: collections.deque = collections.deque()
+        self.last = start - 1.0
+        self.idle = True
+        self._late: collections.deque = collections.deque()   # (time, lateness in frames + _shift)
+        self._shift = 0                          # frames added minus frames removed by stretching
+        self._fixing = 0
+
+    def push(self, stamp: float, data: bytes):
+        self.pending.append((stamp, np.frombuffer(data, np.int16).reshape(-1, 2)))
+
+    def _pad(self, frames: int) -> np.ndarray:
+        self.sent += frames
+        return np.zeros((frames, 2), np.int16)
+
+    def pull(self, now: float) -> bytes:
+        """What to write now (possibly nothing)."""
+        if not self.pending:
+            if now - self.last > self.GRACE:
+                self.idle = True
+                short = int((now - self.start - self.LAG) * self.rate) - self.sent
+                if short > 0:
+                    return self._pad(short).tobytes()
+            return b""
+        end, late = self.sent, None
+        for stamp, x in self.pending:
+            end += len(x)
+            d = int((stamp - self.start) * self.rate) - end
+            late = d if late is None else min(late, d)
+        gap = int(self.GAP * self.rate)
+        out = []
+        if late > gap or (self.idle and late > 0):
+            if not self.idle and now - self.pending[0][0] < self.WAIT:
+                return b""
+            out.append(self._pad(late))
+            late = 0
+            self._late.clear()
+        blocks = [x for _, x in self.pending]
+        self.last = self.pending[-1][0]
+        self.pending.clear()
+        self.idle = False
+        x = np.concatenate(blocks)
+        if late < -gap:
+            if late < -5 * self.rate:       # the PC's clock was set back: carry on from here
+                self.start += late / self.rate
+            else:                           # this moment was already filled with silence
+                x = x[min(len(x), -late):]
+            late = 0
+            self._late.clear()
+        x = self._follow(x, now, late)
+        self.sent += len(x)
+        out.append(x)
+        return np.concatenate(out).tobytes()
+
+    def _follow(self, x: np.ndarray, now: float, late: int) -> np.ndarray:
+        """Absorb clock drift: at most 1 sample in 480 (inaudible), only while the offset is worth fixing."""
+        self._late.append((now, late + self._shift))
+        while self._late[0][0] < now - 2.0:
+            self._late.popleft()
+        n = len(x)
+        if n < 100 or now - self._late[0][0] < 1.5:
+            return x
+        off = min(v for _, v in self._late) - self._shift
+        if abs(off) > self.DRIFT * self.rate:
+            self._fixing = 1 if off > 0 else -1
+        elif off * self._fixing < 0.002 * self.rate:
+            self._fixing = 0
+        if not self._fixing:
+            return x
+        k = self._fixing * max(1, n // 480)
+        self._shift += k
+        return stretch(x, n + k)
+
+
+class PipeFeeder(threading.Thread):
+    """Serves one source to ffmpeg through a named pipe (Windows) or FIFO (POSIX), starting at clock time `start`."""
+
+    def __init__(self, source: Source, name: str, start: float | None = None):
         super().__init__(daemon=True)
         self.source = source
         self.path = (rf"\\.\pipe\{name}" if IS_WIN else f"/tmp/{name}.fifo")
-        self.bytes_per_sec = source.rate * source.channels * 2
         self._halt = threading.Event()
-        self._q = source.subscribe(maxlen=4000)
+        self._q = source.subscribe(maxlen=4000, stamped=True)
+        self.timeline = Timeline(source.rate, time.time() if start is None else start)
         self._handle = None
         self.connected = threading.Event()
         self._create()
@@ -595,36 +774,28 @@ class PipeFeeder(threading.Thread):
             os.mkfifo(self.path)
 
     def run(self):
+        from .priority import boost_thread
+        boost_thread()
         try:
             if IS_WIN:
                 self._k32.ConnectNamedPipe(ctypes_void(self._handle), None)
                 write = self._win_write
             else:
                 fd = os.open(self.path, os.O_WRONLY)
-                write = lambda b: os.write(fd, b)  # noqa: E731
+
+                def write(b):
+                    b = memoryview(b)
+                    while b:
+                        b = b[os.write(fd, b):]
             self.connected.set()
-            start = time.perf_counter()
-            sent = 0
-            frame = self.source.channels * 2
             while not self._halt.is_set():
                 time.sleep(0.01)
-                target = int((time.perf_counter() - start) * self.bytes_per_sec) // frame * frame
-                chunks = []
-                avail = 0
+                now = time.time()  # (before emptying the queue: nothing in it is newer)
                 while self._q:
-                    c = self._q.popleft()
-                    chunks.append(c)
-                    avail += len(c)
-                buf = b"".join(chunks)
-                behind = target - sent
-                if len(buf) < behind - self.bytes_per_sec // 20:  # >50ms short -> pad silence
-                    buf += bytes(behind - len(buf))
-                elif len(buf) > behind + self.bytes_per_sec // 4:  # >250ms backlog -> drop oldest
-                    buf = buf[len(buf) - behind:]
-                    buf = buf[len(buf) % frame:] if len(buf) % frame else buf
+                    self.timeline.push(*self._q.popleft())
+                buf = self.timeline.pull(now)
                 if buf:
                     write(buf)
-                    sent += len(buf)
         except (BrokenPipeError, OSError):
             pass
         finally:
@@ -698,6 +869,9 @@ class AudioEngine:
         self.gate_settings = GateSettings()
         self.reload_gate()
         cfg.on_change(self._on_cfg)
+        self._repairs: dict[str, dict] = {}   # broken streams being brought back: kind -> {tries, next, devices}
+        self._devices = None                  # every device plugged in (ids), to know when a missing one may be back
+        self._pt_down = False                 # the virtual mic broke and you've been told
         self._defaults = None  # (read on the watcher thread: it sets up COM for itself, not for the UI thread)
         threading.Thread(target=self._watch_defaults, daemon=True, name="AudioDeviceWatch").start()
 
@@ -716,9 +890,10 @@ class AudioEngine:
             except Exception:
                 log.exception("audio device watch failed")
             try:
-                self._check_mic()
+                self._devices = active_endpoint_ids()
+                self._check_streams()
             except Exception:
-                log.exception("mic watchdog failed")
+                log.exception("audio watchdog failed")
 
     def _check_default_mic(self):
         """Apps whose mic is 'Default' (Discord's out of the box) follow Windows' default recording device.
@@ -737,24 +912,49 @@ class AudioEngine:
                          "(like Discord) stopped using the virtual mic. In Discord pick 'CABLE Output' as your "
                          "input device instead of 'Default' and this can't happen.", True)
 
-    def _check_mic(self):
-        """A mic stream can die without a word (driver reset, the interface's control app changing its
-        sample rate, USB hiccup): no more callbacks, so the recording and the virtual mic get pure silence
-        until ClipVault restarts. Mics deliver blocks even in a silent room, so 4 s without one means it's
-        gone: reopen everything. (Not for PC audio: WASAPI loopback delivers nothing while nothing plays.)"""
-        mic = self.mic
-        if not mic or not mic.stalled(4.0):
-            self._mic_wait = 15.0
-            return
+    def _check_streams(self):
+        """Bring back streams that broke, without disturbing the ones that work.
+
+        A stream can die without a word: a driver reset, the output format changing, a USB hiccup. The recording
+        (and the virtual mic) then get pure silence until ClipVault restarts. A mic delivers blocks even in a silent
+        room, so 4 s without one means it's gone. PC audio delivers nothing while nothing plays, so there only
+        Windows having ended the stream counts."""
+        for kind in ("system", "mic"):
+            src = getattr(self, kind)
+            if src is not None and (src.dead() or (kind == "mic" and src.stalled(4.0))):
+                self._repair(kind, src)
+            elif src is None or src.blocks or kind == "system":  # (a reopened mic has to prove itself first)
+                self._repairs.pop(kind, None)
+        if self._pt_holds_ref and self._passthrough is None and self.mic is not None:
+            self._repair("passthrough", None)
+        elif self._passthrough is not None and self._passthrough.live:
+            self._repairs.pop("passthrough", None)
+            self._pt_down = False
+
+    def _repair(self, kind: str, src: "Source | None"):
         now = time.monotonic()
-        wait = getattr(self, "_mic_wait", 15.0)
-        if now - getattr(self, "_mic_reopened", 0.0) < wait:
+        r = self._repairs.setdefault(kind, {"tries": 0, "next": 0.0, "devices": self._devices})
+        replugged = r["devices"] != self._devices
+        if now < r["next"] and not replugged:
             return
-        self._mic_reopened = now
-        self._mic_wait = min(wait * 2, 300.0)  # still dead after a reopen (unplugged?): back off, don't spam
-        log.warning("microphone %s stopped delivering audio - reopening it",
-                    mic.device.name if mic.device else "?")
-        self._follow_defaults(force=True)
+        r["tries"] += 1
+        # Reopening just this stream is free. Re-reading the device list means closing every stream, which is a
+        # gap in the PC audio too: only as the second try, and after that only once a device was plugged in or out.
+        full = replugged or r["tries"] == 2
+        r["devices"] = self._devices
+        r["next"] = now + min(300.0, 5.0 * 2 ** min(r["tries"] - 1, 6))
+        if src is not None:
+            name = src.device.name if src.device else "?"
+            log.warning("%s %s stopped delivering audio - reopening it (try %d%s)",
+                        "PC audio from" if kind == "system" else "microphone", name, r["tries"], ", all devices" if full else "")
+        if full:
+            self._follow_defaults(force=True)
+        elif src is not None:
+            with self._lock:
+                if getattr(self, kind) is src:
+                    src.rebind(src.device)
+        if kind == "passthrough" and self._passthrough is None:
+            self._sync_passthrough()
 
     def _follow_defaults(self, out_changed: bool = True, in_changed: bool = True, force: bool = False):
         a = self.cfg.get("audio")
@@ -849,20 +1049,28 @@ class AudioEngine:
     def restart(self):
         with self._lock:
             if self._refs:
+                old = (self.system, self.mic)
                 self._close()
-                self._open()
+                self._open(old)
 
-    def _open(self):
+    def _open(self, carry: tuple = (None, None)):
+        """carry: the (system, mic) sources being replaced. A recording in progress is still listening to those:
+        it's moved to the new ones, which keep delivering at the rate it was started with."""
         a = self.cfg.get("audio")
+        rates = [s.rate if s else 0 for s in carry]
         if a["system_enabled"]:
-            self.system = Source("system", pick_device("loopback", a["system_device"]), a["system_volume"] / 100)
+            self.system = Source("system", pick_device("loopback", a["system_device"]), a["system_volume"] / 100,
+                                 rate=rates[0])
             self.system.start()
         if a["mic_enabled"]:
             self.mic = Source("mic", self._pick_mic(a["mic_device"]), a["mic_volume"] / 100,
-                              gate=self.gate_settings, mono=a.get("mono_mic", False))
+                              gate=self.gate_settings, mono=a.get("mono_mic", False), rate=rates[1])
             self.mic.ptt_vk = _vk_for(a.get("ptt_key", "")) if a.get("push_to_talk") else 0
             self._sync_denoise()
             self.mic.start()
+        for s, old in ((self.system, carry[0]), (self.mic, carry[1])):
+            if s and old:
+                s.take_over(old)
         for s in (self.system, self.mic):
             if s and s.error:
                 self._notify(f"{'PC audio' if s.kind == 'system' else 'Microphone'} unavailable", s.error, True)
@@ -961,8 +1169,8 @@ class AudioEngine:
                 self.release()
                 return
 
-            def state(ok, msg):
-                if not ok:
+            def state(mon, ok, msg):
+                if not ok and getattr(self, "_monitor", None) is mon:
                     self._notify("Listen to mic", msg, True)
                     self.stop_monitor()
             self._monitor = Passthrough(self.mic, out.name, state)
@@ -990,32 +1198,38 @@ class AudioEngine:
     def monitoring(self) -> bool:
         return getattr(self, "_monitor", None) is not None
 
-    def _pt_state(self, ok: bool, msg: str):
-        self.passthrough_status = msg
-        if not ok:
-            self._notify("Virtual mic stopped", msg, True)
-            with self._lock:
-                self._passthrough = None
-            self.cfg.set("audio.passthrough_enabled", False)
-            self.passthrough_status = f"Stopped — {msg}"  # keep the reason visible (the set() above resets it)
+    def _pt_state(self, pt: "Passthrough", ok: bool, msg: str):
+        with self._lock:
+            if self._passthrough is not pt:
+                return  # an old one that was already replaced
+            if ok:
+                self.passthrough_status = msg
+                return
+            # keep it switched on: a cable that's busy, or not there yet right after Windows starts, comes back
+            # (see _check_streams)
+            self._passthrough = None
+            self.passthrough_status = f"Reconnecting… ({msg})"
+            told, self._pt_down = self._pt_down, True
+        if not told:
+            self._notify("Virtual mic", f"{msg}. ClipVault keeps trying to reconnect it.", True)
 
 
 class Passthrough(threading.Thread):
     """Plays the processed mic into an output device (normally a virtual cable).
 
-    Runs a callback-driven PortAudio output stream on its own thread with a small
-    jitter buffer: underruns play silence, overruns drop the oldest audio, so the
-    virtual mic never drifts behind real time.
+    Runs a callback-driven PortAudio output stream on its own thread, through a small self-adjusting
+    jitter buffer, so the virtual mic neither drops out on a busy PC nor drifts behind real time.
+    on_state(self, ok, message) is told when it's live, and when it ends for any reason but stop().
     """
 
     def __init__(self, src: Source, device_name: str, on_state):
         super().__init__(daemon=True, name="VirtualMic")
-        self.src, self.device_name, self.on_state = src, device_name, on_state
+        self.src, self.device_name = src, device_name
+        self.on_state = lambda ok, msg: on_state(self, ok, msg)
         self._q = src.subscribe(maxlen=40)
         self._halt = threading.Event()
-        self._buf = np.zeros((0, 2), dtype=np.int16)
-        self._lock = threading.Lock()
-        self.out_rate = 48000
+        self._jitter = JitterBuffer(48000)
+        self.live = False
 
     def retarget(self, src: Source):
         self.src.unsubscribe(self._q)
@@ -1023,17 +1237,20 @@ class Passthrough(threading.Thread):
         self._q = src.subscribe(maxlen=40)
 
     def _callback(self, in_data, frame_count, time_info, status):
-        with self._lock:
-            have = self._buf.shape[0]
-            if have >= frame_count:
-                out = self._buf[:frame_count]
-                self._buf = self._buf[frame_count:]
-            else:
-                out = np.vstack([self._buf, np.zeros((frame_count - have, 2), dtype=np.int16)])
-                self._buf = self._buf[:0]
-        return (out.tobytes(), pyaudio.paContinue)
+        return (self._jitter.read(frame_count).tobytes(), pyaudio.paContinue)
 
     def run(self):
+        from .priority import boost_thread
+        boost_thread()
+        try:
+            self._run()
+        except Exception as e:
+            log.exception("virtual mic failed")
+            self.on_state(False, str(e))
+        finally:
+            self.src.unsubscribe(self._q)
+
+    def _run(self):
         _com_init()
         dev = pick_device("output", self.device_name)
         pa = _get_pa()
@@ -1051,6 +1268,7 @@ class Passthrough(threading.Thread):
                  if fam and d.name != dev.name and _cable_family(d.name) == fam and is_virtual_output(d.name)]
         stream, err = None, None
         for cand in [dev] + twins:
+            self._jitter = JitterBuffer(cand.rate)
             try:
                 stream = pa.open(format=pyaudio.paInt16, channels=2, rate=cand.rate, output=True,
                                  output_device_index=cand.index, frames_per_buffer=480, stream_callback=self._callback)
@@ -1066,45 +1284,129 @@ class Passthrough(threading.Thread):
             log.warning("virtual mic open failed: %s", err)
             self.on_state(False, f"Couldn't open {self.device_name}: {err}")
             return
-        self.out_rate = dev.rate
+        self.live = True
         self.on_state(True, f"Live → {dev.name}")
-        max_frames = int(dev.rate * 0.12)  # keep at most 120 ms queued
+        rs, checked = None, 0.0
         try:
             while not self._halt.is_set():
-                if not self._q:
+                now = time.perf_counter()
+                if now - checked > 0.25:
+                    checked = now
+                    if not stream.is_active():
+                        raise RuntimeError("output stream stopped")
+                try:
+                    data = np.frombuffer(self._q.popleft(), dtype=np.int16).reshape(-1, 2)
+                except IndexError:
                     time.sleep(0.003)
                     continue
-                data = np.frombuffer(self._q.popleft(), dtype=np.int16).reshape(-1, 2)
                 if dev.rate != self.src.rate:
-                    data = resample(data, self.src.rate, dev.rate)
-                with self._lock:
-                    self._buf = np.vstack([self._buf, data])
-                    if self._buf.shape[0] > max_frames:
-                        self._buf = self._buf[-max_frames:]
-                if not stream.is_active():
-                    raise RuntimeError("output stream stopped")
-        except Exception as e:
-            log.exception("virtual mic failed")
-            self.on_state(False, str(e))
+                    if rs is None or rs.rates[0] != self.src.rate:
+                        rs = Resampler(self.src.rate, dev.rate)
+                    data = rs.process(data)
+                self._jitter.write(data)
         finally:
+            if self._jitter.underruns:
+                log.info("virtual mic: ran dry %d time(s)", self._jitter.underruns)
             try:
                 stream.stop_stream()
                 stream.close()
             except Exception:
                 pass
-            self.src.unsubscribe(self._q)
 
     def stop(self):
         self._halt.set()
 
 
-def resample(x: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    n_out = max(1, int(round(x.shape[0] * dst_rate / src_rate)))
-    xi = np.linspace(0, x.shape[0] - 1, n_out)
-    out = np.empty((n_out, x.shape[1]), dtype=np.float32)
-    for c in range(x.shape[1]):
-        out[:, c] = np.interp(xi, np.arange(x.shape[0]), x[:, c].astype(np.float32))
-    return out.astype(np.int16)
+def stretch(x: np.ndarray, n_out: int) -> np.ndarray:
+    """The same int16 audio in a few samples more or less (a block that follows on stays click-free)."""
+    n = len(x)
+    if n_out == n or n < 2:
+        return x
+    xi = np.linspace(0, n - 1, n_out)
+    return np.stack([np.interp(xi, np.arange(n), x[:, c]) for c in range(x.shape[1])], 1).round().astype(np.int16)
+
+
+class Resampler:
+    """Changes the sample rate of a stream of int16 blocks. Remembers where it was between blocks: converting each
+    block on its own loses a fraction of a sample every time, which adds up to a gap about once a minute."""
+    TAPS, PHASES = 32, 256
+
+    def __init__(self, src_rate: int, dst_rate: int, channels: int = 2):
+        self.rates = (src_rate, dst_rate, channels)
+        self.step = src_rate / dst_rate
+        cut = min(1.0, dst_rate / src_rate) * 0.95
+        t = np.arange(self.TAPS) - (self.TAPS / 2 - 1) - np.arange(self.PHASES + 1)[:, None] / self.PHASES
+        h = cut * np.sinc(cut * t) * np.kaiser(self.TAPS * 2 + 1, 8.0)[
+            np.clip(np.round(t * 2 + self.TAPS).astype(int), 0, self.TAPS * 2)]
+        self.table = (h / h.sum(1, keepdims=True)).astype(np.float32)
+        self.buf = np.zeros((self.TAPS, channels), np.float32)
+        self.pos = 0.0                       # next output sample's place in buf
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        self.buf = np.concatenate([self.buf, x.astype(np.float32)])
+        n = max(0, math.ceil((len(self.buf) - self.TAPS - self.pos) / self.step))
+        at = self.pos + np.arange(n) * self.step
+        i = at.astype(np.int64)
+        f = ((at - i) * self.PHASES)
+        j = f.astype(np.int64)
+        w = (f - j).astype(np.float32)[:, None]
+        h = self.table[j] * (1 - w) + self.table[np.minimum(j + 1, self.PHASES)] * w
+        out = np.einsum("nt,ntc->nc", h, self.buf[i[:, None] + np.arange(self.TAPS)]) if n else self.buf[:0]
+        self.pos += n * self.step
+        used = min(int(self.pos), len(self.buf))
+        self.buf, self.pos = self.buf[used:], self.pos - used
+        return np.clip(np.round(out), -32768, 32767).astype(np.int16)
+
+
+class JitterBuffer:
+    """Between the mic's blocks and an output device that wants its own, on its own clock.
+
+    Starts playing once a small cushion has built up, keeps the cushion the same size by stretching a sample here
+    and there, and grows it when this PC turns out to need more. Running dry fades out instead of clicking."""
+    MAX = 0.15       # s: never lag further behind than this
+
+    def __init__(self, rate: int, target: float = 0.04):
+        self.rate, self.target = rate, target
+        self._buf = np.zeros((0, 2), np.int16)
+        self._lock = threading.Lock()
+        self._priming = True
+        self._lows: collections.deque = collections.deque(maxlen=200)  # what was left just before each block came in
+        self.underruns = 0
+
+    @property
+    def queued(self) -> int:
+        return len(self._buf)
+
+    def write(self, x: np.ndarray):
+        with self._lock:
+            if not self._priming:
+                self._lows.append(len(self._buf))
+                if len(self._lows) >= 100 and len(x) > 100:
+                    low, k = min(self._lows), max(1, len(x) // 480)
+                    k = -k if low > self.target * self.rate else k if low < self.target * self.rate / 3 else 0
+                    if k:
+                        x = stretch(x, len(x) + k)
+                        self._lows = collections.deque((v + k for v in self._lows), maxlen=200)
+            self._buf = np.concatenate([self._buf, x])
+            if len(self._buf) > self.MAX * self.rate:  # a long hiccup's backlog: skip ahead to now
+                self._buf = self._buf[-int(self.target * self.rate):]
+                self._lows.clear()
+
+    def read(self, n: int) -> np.ndarray:
+        with self._lock:
+            if self._priming:
+                if len(self._buf) < max(n, self.target * self.rate):
+                    return np.zeros((n, 2), np.int16)
+                self._priming = False
+            out, self._buf = self._buf[:n], self._buf[n:]
+            if len(out) == n:
+                return out
+            self.underruns += 1
+            self._priming = True
+            self._lows.clear()
+            self.target = min(0.1, self.target + 0.01)
+            fade = np.linspace(1, 0, len(out), dtype=np.float32)[:, None]
+            return np.concatenate([(out * fade).astype(np.int16), np.zeros((n - len(out), 2), np.int16)])
 
 
 def _com_init():
@@ -1141,7 +1443,7 @@ class LevelSampler:
 
 
 def suggest_threshold(voice_levels: list[float], room_levels: list[float]) -> dict:
-    """Pick a gate threshold between 'me talking' and 'room / wife talking'.
+    """Pick a gate threshold between 'me talking' and 'room / somebody else talking'.
 
     Uses the loud part of your speech (30th percentile of voiced blocks) and the
     loud part of the room (98th percentile), and splits the gap — biased a bit

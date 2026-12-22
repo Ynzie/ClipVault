@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
+import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
+log = logging.getLogger("clipvault.config")
+
 APP_NAME = "ClipVault"
-APP_VERSION = "1.0.0"
 
 
 def app_data_dir() -> Path:
@@ -184,6 +188,50 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
+def load_json(path: Path) -> dict:
+    """Read one of ClipVault's files. A PC that lost power mid-write can leave it empty or cut off: starting over
+    with nothing would then overwrite it for good, so fall back to the copy from the last good start."""
+    bak = path.with_name(path.name + ".bak")
+    for p in (path, bak):
+        for wait in (0.1, 0.4, None):  # (antivirus and backup tools hold files open for a moment)
+            try:
+                text = p.read_text("utf-8")
+            except FileNotFoundError:
+                break
+            except (OSError, UnicodeDecodeError) as e:
+                log.warning("can't read %s: %s", p, e)
+                if wait is None:
+                    break
+                time.sleep(wait)
+                continue
+            try:
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise ValueError("not a settings/library file")
+            except ValueError as e:
+                log.error("%s is damaged (%s)%s", p, e, " - trying the backup copy" if p is path else "")
+                try:
+                    shutil.copyfile(p, p.with_name(p.name + ".damaged"))
+                except OSError:
+                    pass
+                break
+            if p is path:
+                try:
+                    shutil.copyfile(path, bak)
+                except OSError:
+                    pass
+            return data
+    return {}
+
+
+def save_json(path: Path, text: str):
+    """Write it completely before the old one goes away. (Not forced onto the disk: this runs on every step of a
+    slider. If a power cut does catch it, load_json has the backup.)"""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text, "utf-8")
+    os.replace(tmp, path)
+
+
 class Config:
     """Thread-safe dict-ish settings with dotted access and change listeners."""
 
@@ -191,12 +239,7 @@ class Config:
         self.path = Path(path) if path else (app_data_dir() / "settings.json")
         self._lock = threading.RLock()
         self._listeners: list = []
-        data = {}
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text("utf-8"))
-            except Exception:
-                data = {}
+        data = load_json(self.path)
         self.data = _merge(DEFAULTS, data)
         self._migrate(int(data.get("cfg_version", 1)))
 
@@ -252,16 +295,14 @@ class Config:
             try:
                 fn(dotted, value)
             except Exception:
-                pass
+                log.exception("applying %s failed", dotted)
 
     def on_change(self, fn):
         self._listeners.append(fn)
 
     def save(self):
         with self._lock:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=2), "utf-8")
-            os.replace(tmp, self.path)
+            save_json(self.path, json.dumps(self.data, indent=2))
 
     def apply_preset(self, key: str):
         p = QUALITY_PRESETS.get(key)

@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, Qt, Signal, QRectF, QPointF, QPropertyAnimat
 from PySide6.QtGui import (QColor, QPainter, QFont, QIcon, QPixmap, QPen, QLinearGradient, QKeySequence,
                            QPainterPath, QFontDatabase)
 from PySide6.QtWidgets import (QWidget, QAbstractButton, QHBoxLayout, QVBoxLayout, QLabel, QFrame, QLineEdit,
-                               QPushButton, QSizePolicy, QButtonGroup, QSlider)
+                               QPushButton, QSizePolicy, QButtonGroup, QSlider, QGridLayout)
 
 P: dict = {}  # current palette, set by MainWindow
 
@@ -191,15 +191,61 @@ class Card(QFrame):
         return w
 
 
+class Wrap(QWidget):
+    """Widgets side by side in equal columns; as many columns as fit, the rest goes to the next row."""
+
+    def __init__(self, spacing: int = 6, parent=None):
+        super().__init__(parent)
+        self._kids: list[QWidget] = []
+        self._cols = 0
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(spacing)
+
+    def addWidget(self, w: QWidget):
+        self._kids.append(w)
+        self._grid.addWidget(w, 0, len(self._kids) - 1)
+        self._cols = len(self._kids)
+
+    def _one(self) -> int:
+        return max((w.sizeHint().width() for w in self._kids), default=0)
+
+    def sizeHint(self) -> QSize:  # (all in one row: what it takes when there's room)
+        return QSize(self._width(len(self._kids)), super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self._one(), super().minimumSizeHint().height())
+
+    def _width(self, n: int) -> int:
+        return n * self._one() + max(0, n - 1) * self._grid.spacing()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        n = len(self._kids)
+        cols = next((c for c in range(n, 1, -1) if self._width(c) <= self.width()), 1)
+        if cols == n - 1 and n > 2:
+            cols = max(1, (n + 1) // 2)  # (3 + 2 or 2 + 2, not 4 + 1)
+        if n and cols != self._cols:
+            for c in range(self._cols):
+                self._grid.setColumnStretch(c, 0)
+            self._cols = cols
+            for i, w in enumerate(self._kids):
+                self._grid.addWidget(w, i // cols, i % cols)
+            for c in range(cols):
+                self._grid.setColumnStretch(c, 1)
+            self.updateGeometry()
+
+
 class Segmented(QWidget):
     """Row of exclusive chip buttons."""
     changed = Signal(str)
 
     def __init__(self, options: list[tuple[str, str]], value: str, parent=None):
         super().__init__(parent)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        h = Wrap(6)
+        lay.addWidget(h)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.buttons = {}
@@ -412,7 +458,7 @@ class SensitivityMeter(QWidget):
     """Discord-style input sensitivity bar: live mic level with a draggable threshold.
 
     Left of the handle (quieter) = muted; right of it = transmitted. The bar turns green
-    while the gate is open, so you can see exactly when your wife's voice would get through.
+    while the gate is open, so you can see exactly when somebody else's voice would get through.
     """
     thresholdChanged = Signal(float)
     thresholdCommitted = Signal(float)

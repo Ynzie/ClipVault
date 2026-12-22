@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -76,6 +77,26 @@ def app_icon(p: dict, size=256) -> QIcon:
     return QIcon(pm)
 
 
+class _TopBar(QWidget):
+    """The hotkey buttons along the top. On a narrow window the last ones go instead of all overlapping."""
+
+    def __init__(self):
+        super().__init__()
+        self.entries: list[QWidget] = []
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        m = self.layout().contentsMargins()
+        room = self.width() - m.left() - m.right() - 150  # (150: the mic state on the right)
+        gap = self.layout().spacing()
+        for b in self.entries:
+            room -= b.minimumWidth() + gap
+            b.setVisible(room >= 0)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, ctl, start_hidden=False):
         super().__init__()
@@ -108,6 +129,7 @@ class MainWindow(QMainWindow):
         ctl.cfg.on_change(lambda k, v: (k.startswith("hotkeys") or k == "recording.clip_alt_seconds") and W.ui_call(self._hk_timer.start))
         self._tick = QTimer(self, interval=1000, timeout=self._update_status)
         self._tick.start()
+        self._behind = False   # the library changed while the window was hidden
         self._lib_refresh = QTimer(self, singleShot=True, interval=600, timeout=self._refresh_library)
         self._update_status()
 
@@ -117,6 +139,7 @@ class MainWindow(QMainWindow):
         # theme click is deferred to here), so restyling the app only touches a near-empty window instead of
         # two full copies of the UI; and keep painting off until the new screen is ready (no flash/glitch).
         self.setUpdatesEnabled(False)
+        self._shown = None  # (what the status area shows now: nothing, it's new)
         old = self.takeCentralWidget()
         if old is not None:
             import shiboken6
@@ -192,7 +215,7 @@ class MainWindow(QMainWindow):
         v.addLayout(brand)
         v.addSpacing(10)
 
-        # status card
+        # status card (keeps its height: on a short window the lists below scroll instead)
         card = QFrame()
         card.setObjectName("card")
         cv = QVBoxLayout(card)
@@ -230,9 +253,19 @@ class MainWindow(QMainWindow):
         v.addWidget(card)
         v.addSpacing(6)
 
+        # everything below scrolls when the window is short or there are many games
+        side_scroll = QScrollArea()
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QFrame.NoFrame)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        sw = QWidget()
+        sv = QVBoxLayout(sw)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(4)
         sec = QLabel("LIBRARY")
         sec.setObjectName("section")
-        v.addWidget(sec)
+        sv.addWidget(sec)
         self.nav_group = QButtonGroup(self)
         self.nav_btns = {}
         for key, label, g in (("all", "All media", "library"), ("clips", "Clips", "film"), ("sessions", "Long recordings", "rec"),
@@ -247,20 +280,11 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _=False, k=key: self._nav(k))
             self.nav_group.addButton(b)
             self.nav_btns[key] = b
-            v.addWidget(b)
-        # games + albums scroll if there are many
-        side_scroll = QScrollArea()
-        side_scroll.setWidgetResizable(True)
-        side_scroll.setFrameShape(QFrame.NoFrame)
-        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        side_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
-        sw = QWidget()
-        sv = QVBoxLayout(sw)
-        sv.setContentsMargins(0, 0, 0, 0)
-        sv.setSpacing(2)
-        sec = QLabel("GAMES")  # outside the scroll area: never half cut off when the list is scrolled
+            sv.addWidget(b)
+        sec = QLabel("GAMES")
         sec.setObjectName("section")
-        v.addWidget(sec)
+        sv.addSpacing(6)
+        sv.addWidget(sec)
         self.games_box = QVBoxLayout()
         self.games_box.setSpacing(2)
         sv.addLayout(self.games_box)
@@ -301,7 +325,7 @@ class MainWindow(QMainWindow):
         return sb
 
     def _topbar(self) -> QWidget:
-        tb = QWidget()
+        tb = _TopBar()
         tb.setObjectName("topbar")
         tb.setFixedHeight(54)
         h = QHBoxLayout(tb)
@@ -333,6 +357,7 @@ class MainWindow(QMainWindow):
             b.setFixedHeight(34)
             b.clicked.connect(fn)
             h.addWidget(b)
+            tb.entries.append(b)
         h.addStretch(1)
         self.mic_ind = QLabel()
         self.mic_ind.setObjectName("muted")
@@ -477,18 +502,27 @@ class MainWindow(QMainWindow):
         self.pipe_lbl.setText(r.status_line if r.state == "buffering" else "")
         self.notgame_btn.setVisible(bool(self.ctl.games.current))
         buffering = r.state in ("buffering", "starting")
-        self.buf_btn.setText("Stop" if buffering else "Start")
-        self.buf_btn.setIcon(icon("stop" if buffering else "play"))
-        self.long_btn.setText("Stop rec" if r.long else "Long rec")
-        self.long_btn.setObjectName("rec" if r.long else "")
-        self.long_btn.style().unpolish(self.long_btn)
-        self.long_btn.style().polish(self.long_btn)
-        self.t_buf.setText("Stop buffer" if buffering else "Start buffer")
-        self.t_long.setText("Stop long recording" if r.long else "Start long recording")
+        shown = (buffering, bool(r.long))
+        if shown != self._shown:  # (new icons and restyling cost real time on a slow PC: not every second)
+            self._shown = shown
+            self.buf_btn.setText("Stop" if buffering else "Start")
+            self.buf_btn.setIcon(icon("stop" if buffering else "play"))
+            self.long_btn.setText("Stop rec" if r.long else "Long rec")
+            self.long_btn.setObjectName("rec" if r.long else "")
+            self.long_btn.style().unpolish(self.long_btn)
+            self.long_btn.style().polish(self.long_btn)
+            self.t_buf.setText("Stop buffer" if buffering else "Start buffer")
+            self.t_long.setText("Stop long recording" if r.long else "Start long recording")
         tip = f"ClipVault — {self.state_lbl.text()}" + (f" · {r.game}" if r.game else "")
-        self.tray.setToolTip(tip)
+        if tip != self.tray.toolTip():
+            self.tray.setToolTip(tip)
         mic = self.ctl.audio.mic
-        if mic and mic.gate is not None and r.state == "buffering":
+        if mic and mic.error and r.state == "buffering":
+            self.mic_ind.setText("🎙 Mic: not working")
+            self.mic_ind.setToolTip(mic.error)
+            self.mic_ind.setStyleSheet(f"color: {P['warn']};")
+        elif mic and mic.gate is not None and r.state == "buffering":
+            self.mic_ind.setToolTip("")
             on = mic.gate.is_open
             self.mic_ind.setText("🎙 Mic: transmitting" if on else "🎙 Mic: gated")
             self.mic_ind.setStyleSheet(f"color: {P['ok'] if on else P['faint']};")
@@ -529,14 +563,31 @@ class MainWindow(QMainWindow):
             b.customContextMenuRequested.connect(lambda pos, b=b, name=name: self._album_ctx(b, pos, name))
             b.clicked.connect(lambda _=False, name=name: (self.library.set_view("album:" + name), self.show_page("library")))
             self.albums_box.addWidget(b)
-        u = self.ctl.library.usage()
+        threading.Thread(target=self._measure, daemon=True).start()  # (asks the disk: a sleeping one takes seconds)
+
+    def _measure(self):
+        try:
+            u = self.ctl.library.usage()
+        except Exception:
+            return
+        W.ui_call(lambda: self._show_storage(u))
+
+    def _show_storage(self, u):
         d = u["disk"]
         if d["total"]:
             self.storage_bar.setValue(int(d["used"] / d["total"] * 1000))
         linked = f" · {human_size(u['linked'])} linked" if u.get("linked") else ""
         self.storage_lbl.setText(f"{human_size(u['library'])} in ClipVault{linked} · {human_size(d['free'])} free")
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._behind:
+            QTimer.singleShot(0, self._refresh_library)
+
     def _refresh_library(self):
+        self._behind = not self.isVisible()
+        if self._behind:  # in the tray, usually with a game running: catch up when the window is opened
+            return
         self._refresh_counts()
         if self.stack.currentWidget() is self.library:
             self.library.refresh()
@@ -544,7 +595,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ events
     def _on_event(self, name, payload):
         if name == "library_changed":
-            if payload and self.stack.currentWidget() is self.library:
+            if payload and self.isVisible() and self.stack.currentWidget() is self.library:
                 self.library.update_item(payload)
             self._lib_refresh.start()
         elif name == "scan_state":

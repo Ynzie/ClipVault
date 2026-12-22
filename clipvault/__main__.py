@@ -17,6 +17,9 @@ def main():
 
     from .core import logs
     logs.setup()
+    from .core.priority import boost_process
+    boost_process()  # a game using the whole CPU must not hold up the audio
+    sys.setswitchinterval(0.001)  # (and neither must the UI: hand over to the audio threads sooner)
     from PySide6.QtWidgets import QApplication
     from PySide6.QtCore import Qt, qInstallMessageHandler
     qInstallMessageHandler(logs.qt_message_handler)

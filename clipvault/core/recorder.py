@@ -37,6 +37,7 @@ import logging
 from . import ffmpeg as ff
 from . import hdr as hdrmod
 from .audio import AudioEngine, PipeFeeder
+from .priority import boost_process
 
 
 log = logging.getLogger("clipvault.recorder")
@@ -386,7 +387,7 @@ class Recorder:
         for kind, src in (("system", self.audio.system), ("mic", self.audio.mic)):
             if src is None:
                 continue
-            feeder = PipeFeeder(src, f"clipvault_{kind}_{tag}")
+            feeder = PipeFeeder(src, f"clipvault_{kind}_{tag}", start=t0 + ff.AUDIO_START)
             feeder.start()
             run.feeders.append(feeder)
             audio_inputs.append({"pipe": feeder.path, "rate": src.rate, "kind": kind})
@@ -399,6 +400,8 @@ class Recorder:
         try:
             run.proc = ff.popen(plan.args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True, errors="replace")
+            # (software encoding uses the whole CPU: that one must not get ahead of the game)
+            boost_process(getattr(run.proc, "_handle", None), priority=plan.vendor != "cpu")
         except Exception as e:
             self.last_error = f"Could not start ffmpeg: {e}"
             log.error(self.last_error)
@@ -424,7 +427,8 @@ class Recorder:
         try:
             for line in run.proc.stderr:
                 line = line.rstrip()
-                if line:
+                # (harmless and endless: the audio's working timestamps wobble, the saved ones are counted)
+                if line and "Queue input is backward in time" not in line and "Last message repeated" not in line:
                     run.log.append(line)
         except Exception:
             pass
@@ -468,11 +472,15 @@ class Recorder:
 
     # ------------------------------------------------------------------ watcher
     def _watch_loop(self):
+        warned = 0.0
         while not self._stop.wait(0.5):
             try:
                 self._tick()
             except Exception as e:  # never let the watcher die
                 self.last_error = f"watcher: {e}"
+                if time.time() - warned > 60:
+                    warned = time.time()
+                    log.exception("recorder watcher failed")
 
     def _tick(self):
         with self._lock:

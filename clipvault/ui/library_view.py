@@ -471,37 +471,45 @@ class LibraryView(QWidget):
         self.scan_pill.hide()
         head.addWidget(self.scan_pill, 0, Qt.AlignVCenter)
         head.addStretch(1)
+        # search and filters: next to the title, or on their own line when the window is too narrow for both
+        self._outer, self._head = v, head
+        self._tools = QWidget()
+        tools = QHBoxLayout(self._tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        self._tools_below = False
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search clips, games…")
         self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(220)
+        self.search.setMinimumWidth(110)
+        self.search.setMaximumWidth(220)
         self.search.addAction(icon("search", P.get("muted")), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self.refresh)
-        head.addWidget(self.search)
+        tools.addWidget(self.search)
         self.game = QComboBox()
         self.game.setMinimumWidth(170)
         self.game.currentIndexChanged.connect(self._game_changed)
-        head.addWidget(self.game)
+        tools.addWidget(self.game)
         self.source = QComboBox()
         for k, l in (("all", "All sources"), ("clipvault", "ClipVault"), ("linked", "Linked / imported")):
             self.source.addItem(l, k)
         self.source.currentIndexChanged.connect(self.refresh)
-        head.addWidget(self.source)
+        tools.addWidget(self.source)
         self.sort = QComboBox()
         for k, l in (("newest", "Newest first"), ("oldest", "Oldest first"), ("largest", "Largest"), ("longest", "Longest")):
             self.sort.addItem(l, k)
         self.sort.currentIndexChanged.connect(self.refresh)
-        head.addWidget(self.sort)
+        tools.addWidget(self.sort)
         imp = QPushButton(" Import")
         imp.setIcon(icon("add"))
         imp.setToolTip("Add videos or screenshots from anywhere (they stay where they are)")
         imp.clicked.connect(self._import)
-        head.addWidget(imp)
+        tools.addWidget(imp)
         fold = QPushButton()
         fold.setIcon(icon("folder"))
         fold.setToolTip("Open capture folder")
         fold.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ctl.cfg.storage))))
-        head.addWidget(fold)
+        tools.addWidget(fold)
+        head.addWidget(self._tools)
         v.addLayout(head)
 
         self.trash_bar = QHBoxLayout()
@@ -593,6 +601,17 @@ class LibraryView(QWidget):
         self.set_view("all")
 
     # -------------------------------------------------------------- data
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        below = self.width() < self._tools.sizeHint().width() + self.title.sizeHint().width() + 200
+        if below != self._tools_below:
+            self._tools_below = below
+            (self._head if below else self._outer).removeWidget(self._tools)
+            if below:
+                self._outer.insertWidget(1, self._tools)
+            else:
+                self._head.addWidget(self._tools)
+
     def _fill_games(self):
         cur = self.game.currentData()
         self.game.blockSignals(True)

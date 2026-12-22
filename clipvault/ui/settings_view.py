@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 from ..core import audio as audiomod
 from ..core import ffmpeg as ff
 from ..core import hdr as hdrmod
-from ..core.config import QUALITY_PRESETS, app_data_dir, APP_VERSION
+from ..core.config import QUALITY_PRESETS, app_data_dir
+from ..version import VERSION
 from . import widgets as W
 from .theme import THEMES
 from .widgets import P, Card, Toggle, Segmented, SliderValue, HotkeyEdit, icon
@@ -297,7 +298,7 @@ class SettingsView(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
         nav = QWidget()
-        nav.setFixedWidth(220)
+        nav.setFixedWidth(196)
         nav.setStyleSheet(f"background: {P['bg']}; border-right: 1px solid {P['border']};")
         nv = QVBoxLayout(nav)
         nv.setContentsMargins(12, 20, 12, 12)
@@ -311,7 +312,7 @@ class SettingsView(QWidget):
             it.setData(Qt.UserRole, key)
             self.nav.addItem(it)
         nv.addWidget(self.nav, 1)
-        ver = QLabel(f"ClipVault {APP_VERSION}\nLocal-only · no ads · no uploads")
+        ver = QLabel(f"ClipVault {VERSION}\nLocal-only · no ads · no uploads")
         ver.setObjectName("faint")
         nv.addWidget(ver)
         h.addWidget(nav)
@@ -615,8 +616,7 @@ class SettingsView(QWidget):
     # ================================================================== Quality
     def _quality(self):
         page, v = page_scaffold("Quality", "Resolution, frame rate, bitrate and encoder. Recording is done on your GPU.", "film")
-        grid = QGridLayout()
-        grid.setSpacing(10)
+        grid = W.Wrap(10)
         self.preset_btns = {}
         presets = list(QUALITY_PRESETS.items()) + [("custom", {"label": "Custom", "desc": "Your settings"})]
         for i, (k, p) in enumerate(presets):
@@ -629,9 +629,9 @@ class SettingsView(QWidget):
                 color: {P['muted']}; font-weight: 500; }}
                 QPushButton:checked {{ border: 2px solid {P['accent']}; color: {P['text']}; background: {P['accent_soft']}; }}""")
             b.clicked.connect(lambda _=False, k=k: self._apply_preset(k))
-            grid.addWidget(b, 0, i)
+            grid.addWidget(b)
             self.preset_btns[k] = b
-        v.addLayout(grid)
+        v.addWidget(grid)
 
         c = Card("Video")
         self.q_res = combo([(0, "Native (monitor resolution)"), (1440, "1440p"), (1080, "1080p"), (900, "900p"), (720, "720p")],
@@ -656,13 +656,14 @@ class SettingsView(QWidget):
         self.q_cq_row = c.add_row("Quality level", "Lower = better quality, bigger files. 18–22 looks great.", self.q_cq)
         self.q_size = QLabel()
         self.q_size.setObjectName("muted")
+        self.q_size.setWordWrap(True)
         c.add(self.q_size)
         v.addWidget(c)
 
         c = Card("Encoder")
         vendors = [("auto", "Automatic")] + [(k, ff.VENDOR_LABEL[k]) for k in ("amf", "nvenc", "qsv", "cpu")]
         self.q_enc = combo(vendors, self.cfg.get("quality.encoder"), lambda d: self._qset("encoder", d))
-        c.add_row("Video encoder", "Automatic picks your GPU (AMD AMF on the RX 9070 XT).", self.q_enc)
+        c.add_row("Video encoder", "Automatic picks your graphics card, or the processor if it can't encode video.", self.q_enc)
         self.q_speed = Segmented([("speed", "Speed"), ("balanced", "Balanced"), ("quality", "Quality")], self.cfg.get("quality.speed"))
         self.q_speed.changed.connect(lambda k: self._qset("speed", k))
         c.add_row("Encoder preset", "Speed has the lowest in-game impact.", self.q_speed)
@@ -670,6 +671,7 @@ class SettingsView(QWidget):
                   toggle(self.cfg, "quality.zero_copy"))
         self.enc_status = QLabel("Checking encoders…")
         self.enc_status.setObjectName("muted")
+        self.enc_status.setWordWrap(True)
         c.add(self.enc_status)
         v.addWidget(c)
         threading.Thread(target=self._probe_encoders, daemon=True).start()
@@ -798,10 +800,12 @@ class SettingsView(QWidget):
         row.addWidget(self.prev_status)
         c.lay.addLayout(row)
         c.lay.addSpacing(10)
-        imgs = QHBoxLayout()
+        imgs = W.Wrap(10)  # (one above the other on a narrow window)
         self.prev_left, self.prev_right = QLabel(), QLabel()
         for lab, cap in ((self.prev_left, "Without fix (Windows default)"), (self.prev_right, "ClipVault auto-fix")):
-            col = QVBoxLayout()
+            box = QWidget()
+            col = QVBoxLayout(box)
+            col.setContentsMargins(0, 0, 0, 0)
             t = QLabel(cap)
             t.setObjectName("muted")
             col.addWidget(t)
@@ -810,8 +814,8 @@ class SettingsView(QWidget):
             lab.setStyleSheet(f"background: #000; border-radius: 8px; color: {P['faint']};")
             lab.setText("No frame yet")
             col.addWidget(lab)
-            imgs.addLayout(col)
-        c.lay.addLayout(imgs)
+            imgs.addWidget(box)
+        c.add(imgs)
         v.addWidget(c)
         self._prev_dir = Path(tempfile.mkdtemp(prefix="clipvault_hdr_"))
         self._raw_png = self._prev_dir / "raw.f16"
@@ -981,7 +985,7 @@ class SettingsView(QWidget):
         cl = QVBoxLayout()
         ct = QLabel("Calibrate for a shared room")
         ct.setStyleSheet("font-weight: 700;")
-        self.cal_text = QLabel("Step 1: you talk for 5 s. Step 2: you stay quiet while your wife talks (or the TV plays) for 5 s. "
+        self.cal_text = QLabel("Step 1: you talk for 5 s. Step 2: you stay quiet while someone else talks (or the TV plays) for 5 s. "
                                "ClipVault puts the line between the two.")
         self.cal_text.setWordWrap(True)
         self.cal_text.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.MinimumExpanding)
@@ -1054,19 +1058,19 @@ class SettingsView(QWidget):
                  "Discord, games or OBS and they all get the same clean mic — like NVIDIA Broadcast. "
                  "This never plays to your speakers/headphones.")
         virt = [d.name for d in devs["output"] if audiomod.is_virtual_output(d.name)]
-        self.pt_toggle = Toggle(bool(a.get("passthrough_enabled")) and bool(virt))
-        self.pt_toggle.setEnabled(bool(virt))
+        # (right after a boot the cable can be missing from the list for a while: never forget the setup over that)
+        saved = a.get("passthrough_device") or ""
+        self.pt_toggle = Toggle(bool(a.get("passthrough_enabled")))
+        self.pt_toggle.setEnabled(bool(virt or saved))
         self.pt_toggle.toggled.connect(lambda x: self.cfg.set("audio.passthrough_enabled", x))
         c.add_row("Enable virtual mic output", "", self.pt_toggle)
-        cur = a.get("passthrough_device") if a.get("passthrough_device") in virt else (next((n for n in virt if "cable input" in n.lower()), virt[0]) if virt else "")
-        if cur != a.get("passthrough_device"):
+        cur = saved or next((n for n in virt if "cable input" in n.lower()), virt[0] if virt else "")
+        if cur != saved:
             self.cfg.set("audio.passthrough_device", cur)
-            if not virt:
-                self.cfg.set("audio.passthrough_enabled", False)
-        if virt:
+        if cur:
             c.add_row("Send to", "Use 'CABLE Input'. Then in Discord set Input Device to 'CABLE Output' and turn Discord's own "
                       "input sensitivity / noise suppression off.",
-                      combo([(n, n) for n in virt], cur, lambda d: self.cfg.set("audio.passthrough_device", d), 300))
+                      combo(([] if cur in virt else [(cur, f"{cur} (not connected)")]) + [(n, n) for n in virt], cur, lambda d: self.cfg.set("audio.passthrough_device", d), 300))
         else:
             warn = QLabel("No virtual audio cable found. Install VB-Cable (free), restart ClipVault, and it will show up here.")
             warn.setObjectName("muted")
@@ -1155,7 +1159,7 @@ class SettingsView(QWidget):
             self.cal_prog.setValue(int(cal["t"] / frames * 100))
             if cal["t"] >= frames:
                 cal.update(step=2, t=0)
-                self.cal_text.setText("<b>Get ready…</b> Now stay quiet. Have your wife talk at her normal volume "
+                self.cal_text.setText("<b>Get ready…</b> Now stay quiet. Have someone else in the room talk normally "
                                       "(or let the room be as loud as usual).")
         elif cal["step"] == 2:
             if cal["t"] >= 75:
@@ -1242,6 +1246,7 @@ class SettingsView(QWidget):
         c.add(self.usage_bar)
         self.usage_lbl = QLabel()
         self.usage_lbl.setObjectName("muted")
+        self.usage_lbl.setWordWrap(True)
         c.lay.addSpacing(6)
         c.add(self.usage_lbl)
         v.addWidget(c)
@@ -1436,7 +1441,7 @@ class SettingsView(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         self.custom_snd = QLineEdit(self.cfg.get("alerts.custom_path"))
         self.custom_snd.setReadOnly(True)
-        self.custom_snd.setMinimumWidth(240)
+        self.custom_snd.setMinimumWidth(150)
         bb = QPushButton("Browse…")
 
         def pick():

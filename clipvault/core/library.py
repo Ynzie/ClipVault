@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import ffmpeg as ff
+from .config import load_json, save_json
 
 log = logging.getLogger("clipvault.library")
 
@@ -197,14 +198,10 @@ class Library:
     def reload(self):
         with self._lock:
             self.items, self.excluded, self.album_names = {}, set(), []
-            if self.db_path.exists():
-                try:
-                    data = json.loads(self.db_path.read_text("utf-8"))
-                    self.items = {i["id"]: i for i in data.get("items", [])}
-                    self.excluded = set(data.get("excluded", []))
-                    self.album_names = list(data.get("albums", []))
-                except Exception:
-                    self.items = {}
+            data = load_json(self.db_path)
+            self.items = {i["id"]: i for i in data.get("items", []) if i.get("id") and i.get("path")}
+            self.excluded = set(data.get("excluded", []))
+            self.album_names = list(data.get("albums", []))
             # drop entries whose files were deleted (but not when their drive/folder is offline)
             for k, v in list(self.items.items()):
                 p = Path(v["path"])
@@ -233,9 +230,7 @@ class Library:
             text = json.dumps({"version": 2, "items": [dict(v) for v in self.items.values()],
                                "excluded": sorted(self.excluded), "albums": list(self.album_names)}, indent=1)
             try:
-                tmp = self.db_path.with_suffix(".tmp")
-                tmp.write_text(text, "utf-8")
-                os.replace(tmp, self.db_path)
+                save_json(self.db_path, text)
             except OSError:
                 pass  # drive busy/offline — next save retries
 

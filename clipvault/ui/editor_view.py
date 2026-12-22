@@ -412,31 +412,37 @@ class EditorView(QWidget):
         self.time.setMinimumWidth(170)
         ctr.addWidget(self.time)
         ctr.addStretch(1)
+        # the rest of the row; goes to a line of its own when the window is too narrow for both
+        self._tools = QWidget()
+        tools = QHBoxLayout(self._tools)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(6)
+        self._ctr, self._left, self._narrow = ctr, lv, False
         bm = QPushButton(" Bookmark")
         bm.setIcon(icon("bookmark"))
         bm.setToolTip("Add bookmark at playhead (B)")
         bm.clicked.connect(self.add_bookmark)
-        ctr.addWidget(bm)
+        tools.addWidget(bm)
         sin = QPushButton("Set start [I]")
         sin.clicked.connect(lambda: self._set_trim(a=self.timeline.pos))
         sout = QPushButton("Set end [O]")
         sout.clicked.connect(lambda: self._set_trim(b=self.timeline.pos))
-        ctr.addWidget(sin)
-        ctr.addWidget(sout)
+        tools.addWidget(sin)
+        tools.addWidget(sout)
         self.speed = QComboBox()
         for s in (0.25, 0.5, 1.0, 1.5, 2.0):
             self.speed.addItem(f"{s:g}×", s)
         self.speed.setCurrentIndex(2)
         self.speed.currentIndexChanged.connect(lambda: self.player.set_speed(self.speed.currentData()))
-        ctr.addWidget(self.speed)
-        ctr.addWidget(W.glyph_label("volume", 14))
+        tools.addWidget(self.speed)
+        tools.addWidget(W.glyph_label("volume", 14))
         self.vol = QSlider(Qt.Horizontal)
         self.vol.setRange(0, 100)
         self.vol.setValue(80)
         self.vol.setFixedWidth(90)
         self.vol.valueChanged.connect(self.player.set_volume)
         self.player.set_volume(80)
-        ctr.addWidget(self.vol)
+        tools.addWidget(self.vol)
         zo = QPushButton()
         zo.setIcon(icon("zoom_out"))
         zo.setToolTip("Zoom out")
@@ -445,8 +451,11 @@ class EditorView(QWidget):
         zi.setIcon(icon("zoom_in"))
         zi.setToolTip("Zoom in")
         zi.clicked.connect(lambda: self.timeline.zoom(1.6))
-        ctr.addWidget(zo)
-        ctr.addWidget(zi)
+        tools.addWidget(zo)
+        tools.addWidget(zi)
+        self._zoom_btns = (zo, zi)
+        self._long_labels = [(bm, " Bookmark", ""), (sin, "Set start [I]", "Start [I]"), (sout, "Set end [O]", "End [O]")]
+        ctr.addWidget(self._tools)
         lv.addLayout(ctr)
 
         self.timeline = Timeline()
@@ -456,8 +465,10 @@ class EditorView(QWidget):
         hint = QLabel("Space or click video: play/pause · ←/→ 5s · Shift 1s · , . frame · I/O trim · A add part · "
                       "B bookmark · wheel zoom · Shift+wheel scroll")
         hint.setObjectName("faint")
+        hint.setWordWrap(True)
         lv.addWidget(hint)
         root.addWidget(left, 1)
+        self._left_pane = left
 
         # playhead/time polling — 30 fps, independent of the video engine's frame rate
         self._tick = QTimer(self, interval=33, timeout=self._poll)
@@ -635,6 +646,26 @@ class EditorView(QWidget):
             btn.setFocusPolicy(Qt.NoFocus)  # otherwise Space re-clicks the last button instead of play/pause
 
     # ------------------------------------------------------------------ load
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._fit)  # (once the panes have their new widths)
+
+    def _fit(self):
+        w = self._left_pane.width()
+        for z in self._zoom_btns:  # (the mouse wheel zooms too)
+            z.setVisible(w >= 560)
+        narrow = w < 980
+        if narrow == self._narrow:
+            return
+        self._narrow = narrow
+        for b, long, short in self._long_labels:
+            b.setText(short if narrow else long)
+        (self._ctr if narrow else self._left).removeWidget(self._tools)
+        if narrow:
+            self._left.insertWidget(self._left.indexOf(self.timeline), self._tools, 0, Qt.AlignLeft)
+        else:
+            self._ctr.addWidget(self._tools)
+
     def load(self, item: dict):
         self._load_token += 1
         token = self._load_token

@@ -280,6 +280,11 @@ def session_movflags() -> str:
     return ("+hybrid_fragmented" if "hybrid_fragmented" in out else "") + "+frag_keyframe+empty_moov+default_base_moof"
 
 
+AUDIO_START = 1.0  # where the audio pipes begin on a run's clock (seconds after its t0)
+AUDIO_SLACK = 0.05  # extra lateness (s) allowed to the audio before ffmpeg holds up the screen capture for it
+AAC_FRAME = 1024   # samples in every packet the AAC encoder writes (its first one is lead-in, before the real start)
+
+
 def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path, t0: float,
                          display_hdr: hdrmod.DisplayHDR | None, force_cpu_path: bool = False,
                          session_out: Path | None = None, session_plain: bool = False) -> RecordPlan:
@@ -344,7 +349,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
         vchain += f",fps={fps}"
 
     if not IS_WIN:  # dev/test harness: synthetic source standing in for ddagrab
-        dda = f"testsrc2=size=1280x720:rate={fps}"
+        dda = f"testsrc2=size=1280x720:rate={fps},realtime=limit=60"  # (paced, like a real screen)
         if hdr_mode in ("tonemap", "hdr10"):
             fake = "format=gbrpf32le"  # (swscale can't write rgbaf16; libplacebo reads either)
         else:
@@ -365,10 +370,17 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     # recorded 14-25 fps instead of 60 (worst with a game running uncapped).
     fc = []
     labels = []
+    # The clock of the saved audio is a sample count: the pipes deliver an unbroken stream that starts AUDIO_START
+    # seconds after t0 (audio.Timeline sees to that), so packet N belongs at exactly N * 1024 samples (setts, below).
+    # Timing it by when ffmpeg got round to *reading* it (with aresample=async) looked the same on a fast PC, but on a
+    # busy one every late read became a hole: 0.1-0.4 s of silence, then as much audio cut to catch up again.
+    # The inputs keep their time-of-reading stamps, but only for ffmpeg's own scheduling: it pauses any input more than
+    # 0.1 s ahead of the slowest track, and when that's the screen capture, frames are lost. AUDIO_SLACK on top of the
+    # stamps lets the audio be that much later before it happens (much more would have it pause the audio instead).
     for i, ai in enumerate(audio_inputs, start=1):
-        args += ["-use_wallclock_as_timestamps", "1", "-itsoffset", f"{-t0 + sync:.6f}",
+        args += ["-use_wallclock_as_timestamps", "1", "-itsoffset", f"{-t0 + AUDIO_SLACK:.6f}",
                  "-f", "s16le", "-ar", str(ai["rate"]), "-ac", "2", "-i", ai["pipe"]]
-        chain = "aresample=48000:async=1000:min_hard_comp=0.1"  # (noise suppression happens on the mic itself)
+        chain = "aresample=48000"  # (noise suppression happens on the mic itself)
         fc.append(f"[{i}:a]{chain},asplit=2[{ai['kind']}A][{ai['kind']}B]")
         labels.append(ai["kind"])
 
@@ -398,14 +410,17 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     elif not zero_copy or vendor == "amf":
         args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     if labels:
-        args += ["-c:a", "aac", "-b:a", f"{int(a.get('bitrate_k', 192))}k", "-ar", "48000"]
+        args += ["-c:a", "aac", "-b:a", f"{int(a.get('bitrate_k', 192))}k", "-ar", "48000",
+                 "-bsf:a", f"setts=ts=({AUDIO_START + sync:.6f}+(N-1)*{AAC_FRAME}/48000)/TB"]
         for i, t in enumerate(titles):
             args += [f"-metadata:s:a:{i}", f"title={t}"]
     if session_out is not None:
         flags = session_movflags()
         if session_plain:  # fallback if this FFmpeg/encoder can't do the hybrid kind (tidied into a normal MP4 afterwards)
             flags = flags.replace("+hybrid_fragmented", "")
-        args += ["-max_muxing_queue_size", "4096", "-movflags", flags, "-f", "mp4", str(session_out)]
+        # flush_packets: hand every finished chunk to Windows at once. With a still, silent screen it sat in ffmpeg's
+        # own write buffer for up to a minute: clips waited for it, and the recorder looked hung and was restarted.
+        args += ["-max_muxing_queue_size", "4096", "-flush_packets", "1", "-movflags", flags, "-f", "mp4", str(session_out)]
     seg = int(rec.get("segment_seconds", 2))
     # muxdelay/preload 0: the MPEG-TS muxer otherwise shifts every timestamp by 1.4 s, so the pieces' times
     # wouldn't match the segment list (clips ended ~1.4 s before you pressed the key)
