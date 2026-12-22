@@ -497,8 +497,7 @@ class MainWindow(QMainWindow):
         press = f"Press {key}" if key else "Click Clip at the top"
         length = f"{secs} seconds" if secs < 60 else "minute" if secs == 60 else f"{secs / 60:g} minutes"
         if r.long:
-            does = {"bookmark": "bookmarks a moment", "clip": "saves a clip", "both": "bookmarks and saves a clip"}.get(
-                cfg.get("recording.session_key", "bookmark"), "bookmarks a moment")
+            does = "bookmarks a moment" if cfg.get("recording.session_key", "clip") == "bookmark" else "saves a clip"
             auto = bool(self.ctl.games.current and cfg.get("recording.full_session") and cfg.get("recording.mode") != "manual")
             return ("rec", f"Recording  {human_dur(time.time() - r.long.start)}", r.game or r.long.game,
                     f"Saving everything{' until you close the game' if auto else ''}." + (f" {key} {does}." if key else ""))

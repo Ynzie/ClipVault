@@ -156,11 +156,10 @@ class Controller(QObject):
                 rec.split_long_recording()
                 return
             if rec.long:
-                mode = self.cfg.get("recording.session_key", "bookmark")
-                if mode in ("bookmark", "both"):
+                if self.cfg.get("recording.session_key", "clip") == "bookmark":
                     rec.bookmark()
-                if mode in ("clip", "both"):
-                    rec.clip()
+                else:
+                    rec.clip()  # (marks the moment in the long recording too)
             else:
                 rec.clip()
         elif name == "clip_alt":

@@ -84,7 +84,8 @@ def test_status_says_plainly_if_it_is_recording(tmp_path):
     kind, head, game, hint = _status(tmp_path, "buffering", "Halo", clip_seconds=60)
     assert (kind, head, game) == ("rec", "Recording", "Halo") and "save the last minute" in hint
     long = types.SimpleNamespace(start=time.time() - 65, game="Halo")
-    assert _status(tmp_path, "buffering", "Halo", long)[1] == "Recording  1:05"
+    status = _status(tmp_path, "buffering", "Halo", long)
+    assert status[1] == "Recording  1:05" and "saves a clip" in status[3]
     assert _status(tmp_path, "error", "Halo")[1] == "Not recording"
 
 

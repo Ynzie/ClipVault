@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from clipvault.core import ffmpeg as ff
 from clipvault.core.config import Config, load_json
 
@@ -55,3 +57,24 @@ def test_sync_offset_moves_the_audio(tmp_path):
 def test_long_recordings_are_written_out_at_once(tmp_path):
     args = _command(tmp_path, session=Path("out.mp4"))
     assert args[args.index("-flush_packets") + 1] == "1"
+
+
+def test_clip_key_saves_clips_for_everyone_once(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"cfg_version": 5, "recording": {"session_key": "bookmark"}}))
+    c = Config(p)
+    assert c.get("recording.session_key") == "clip"
+    c.set("recording.session_key", "bookmark")  # chosen on purpose afterwards: it stays
+    assert Config(p).get("recording.session_key") == "bookmark"
+
+
+def test_clip_key_during_a_long_recording():
+    from types import SimpleNamespace
+    pytest.importorskip("PySide6.QtCore")
+    from clipvault.app import Controller
+    for mode, want in (("clip", ["clip"]), ("both", ["clip"]), ("bookmark", ["bookmark"])):
+        did = []
+        rec = SimpleNamespace(long=True, clip=lambda: did.append("clip"), bookmark=lambda: did.append("bookmark"))
+        cfg = {"recording.session_key": mode}
+        Controller._on_hotkey(SimpleNamespace(recorder=rec, cfg=SimpleNamespace(get=lambda k, d=None: cfg.get(k, d))), "clip")
+        assert did == want

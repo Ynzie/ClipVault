@@ -31,7 +31,7 @@ A local-only, ad-free game recorder (Medal replacement). Everything stays on you
 
 | Key | Action |
 |---|---|
-| F8 | Save clip — during a session: bookmark (configurable). Hold ~1 s: split session |
+| F8 | Save clip (also marks the moment during a long recording). Hold ~1 s: split session |
 | Alt+F7 | Start / stop long recording |
 | F9 | Bookmark |
 | F7 | Screenshot |

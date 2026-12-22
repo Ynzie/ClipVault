@@ -393,8 +393,8 @@ class SettingsView(QWidget):
                   "when the game closes — nothing is ever missed.", toggle(self.cfg, "recording.full_session"))
         c.add_row("Review after the game closes", "Pops up your session and clips so you can keep, delete or clip them right away.",
                   toggle(self.cfg, "recording.review_after_game"))
-        c.add_row("Clip key during a session", "What your clip hotkey does while a long recording is running.",
-                  combo([("bookmark", "Add a bookmark"), ("clip", "Save a clip"), ("both", "Bookmark + save a clip")],
+        c.add_row("Clip key during a session", "What your clip hotkey does while the whole game is being recorded.",
+                  combo([("clip", "Save a clip"), ("bookmark", "Only add a bookmark")],
                         self.cfg.get("recording.session_key"), lambda d: self.cfg.set("recording.session_key", d), 220))
         c.add_row("Hold clip key to split session", "Hold ~1 s to save the current session and start a new one (one file per match).",
                   toggle(self.cfg, "recording.long_press_split"))
@@ -512,7 +512,7 @@ class SettingsView(QWidget):
     def _hotkeys(self):
         page, v = page_scaffold("Hotkeys", "Global shortcuts — they work while you're in a fullscreen game.", "keyboard")
         c = Card()
-        rows = [("clip", "Save clip", "Save the last moments of gameplay (bookmark during a session; hold to split)."),
+        rows = [("clip", "Save clip", "Save the last moments of gameplay (hold to split a long recording)."),
                 ("clip_alt", "Save long clip", "A second clip key with its own length."),
                 ("long_recording", "Start / stop long recording", "Records the whole session; clips you take are linked to it."),
                 ("bookmark", "Bookmark", "Mark a moment during a long recording (makes a clip if none is running)."),

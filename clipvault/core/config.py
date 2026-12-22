@@ -56,7 +56,7 @@ DEFAULTS: dict = {
     "recording": {
         "mode": "auto",            # manual | auto (game detected) | always
         "full_session": True,      # auto-start a long recording for the whole game session (Medal's default)
-        "session_key": "bookmark", # what the clip key does during a long recording: bookmark | clip | both
+        "session_key": "clip",     # the clip key during a long recording: clip (also marks the moment) | bookmark
         "long_press_split": True,  # hold the clip key ~1 s during a session to end it and start a new one
         "review_after_game": True, # pop up the keep/delete/clip review when the game closes
         "clip_alt_seconds": 300,
@@ -271,6 +271,9 @@ class Config:
                 games.append("osu!.exe")
             rec["games"] = games
             self.data["cfg_version"] = 5
+        if v < 6:  # the clip key always saves a clip now (it only left a bookmark while a whole game was recorded)
+            self.data["recording"]["session_key"] = "clip"
+            self.data["cfg_version"] = 6
 
     def get(self, dotted: str, default=None):
         cur = self.data
