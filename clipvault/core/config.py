@@ -164,6 +164,7 @@ DEFAULTS: dict = {
         "launch_on_startup": True,
         "overlay": True,             # "Clip saved" pop-up over the game
         "overlay_pos": "top-right",  # top-right | top-left | bottom-right | bottom-left
+        "discord_mb": 10,            # "Copy for Discord" fits this: 10 (free) | 50 (Nitro Basic) | 500 (Nitro)
         "hover_preview": True,       # hover a card to scrub through the video
         "auto_update_check": True,   # look for a newer version on GitHub (at start, then every 3 hours)
         "update_notified": "",       # newest version already announced (each one is announced once)

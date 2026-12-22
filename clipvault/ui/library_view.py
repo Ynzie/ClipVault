@@ -867,11 +867,13 @@ class LibraryView(QWidget):
         one = items[0]
         if len(items) == 1:
             m.addAction(icon("play"), "Open" if one["kind"] == "screenshot" else "Open in editor", lambda: self._open(one))
+            m.addAction(icon("export"), "Copy for Discord", lambda: self.window().copy_for_discord(items))
+            m.addAction(icon("copy"), "Copy original file", lambda: self._copy_files(items))
             m.addAction(icon("folder"), "Show in folder", lambda: reveal(one["path"]))
-            m.addAction(icon("copy"), "Copy file (paste into Discord)", lambda: self._copy_files(items))
             m.addAction(icon("rename"), "Rename…", lambda: self._rename(one))
         else:
-            m.addAction(icon("copy"), f"Copy {len(items)} files", lambda: self._copy_files(items))
+            m.addAction(icon("export"), f"Copy {len(items)} for Discord", lambda: self.window().copy_for_discord(items))
+            m.addAction(icon("copy"), f"Copy {len(items)} original files", lambda: self._copy_files(items))
         fav = not all(i.get("favorite") for i in items)
         m.addAction(icon("star_on" if fav else "star"), "Add to favorites" if fav else "Remove from favorites",
                     lambda: [lib.update(i["id"], favorite=fav) for i in items])
@@ -911,7 +913,7 @@ class LibraryView(QWidget):
         md = QMimeData()
         md.setUrls([QUrl.fromLocalFile(i["path"]) for i in items])
         QApplication.clipboard().setMimeData(md)
-        self.window().toast("Copied", "Paste into Discord, a folder, anywhere")
+        self.window().toast("Original copied", "For Discord, right-click and pick Copy for Discord", ms=5000)
 
     def _rename(self, it):
         name, ok = QInputDialog.getText(self, "Rename", "Title:", text=nice_title(it))

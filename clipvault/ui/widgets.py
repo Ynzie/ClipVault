@@ -636,8 +636,8 @@ class Toast(QFrame):
         if fn:
             fn()
 
-    def show_msg(self, title: str, sub: str = "", error=False, action: tuple | None = None):
-        """action: (button text, what it does), e.g. Undo."""
+    def show_msg(self, title: str, sub: str = "", error=False, action: tuple | None = None, ms: int = 0):
+        """action: (button text, what it does), e.g. Undo. ms: how long it stays (0 = as usual)."""
         self._action = action[1] if action else None
         self.btn.setVisible(bool(action))
         if action:
@@ -649,12 +649,16 @@ class Toast(QFrame):
         self.ic.setText(G["info" if error else "check"] if icon_font_family() else "")
         self.ic.setStyleSheet(f"color: {P.get('danger' if error else 'accent')}; background: transparent; "
                               f"font-family: '{icon_font_family() or 'Segoe UI'}'; font-size: 16px;")
-        self.adjustSize()
+        for w in (self.t, self.s):
+            w.ensurePolished()
+        self.layout().invalidate()  # (still up with the last text: measure again)
+        self.layout().activate()
+        self.resize(self.layout().sizeHint())
         par = self.parentWidget()
         self.move(par.width() - self.width() - 24, par.height() - self.height() - 24)
         self.raise_()
         self.show()
-        self._timer.start(8000 if action else 4500 if error else 2600)
+        self._timer.start(ms or (8000 if action else 4500 if error else 2600))
 
 
 def audio_output(parent):

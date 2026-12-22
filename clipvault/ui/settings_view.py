@@ -642,7 +642,7 @@ class SettingsView(QWidget):
         c.add_row("Frame rate", "", self.q_fps)
         self.q_codec = Segmented([("h264", "H.264"), ("hevc", "HEVC / H.265"), ("av1", "AV1")], self.cfg.get("quality.codec"))
         self.q_codec.changed.connect(lambda k: self._qset("codec", k))
-        c.add_row("Codec", "H.264 plays everywhere (Discord embeds). HEVC = same quality at ~half the size. AV1 = smallest (RX 9000 / RTX 40+).",
+        c.add_row("Codec", "H.264 plays on every PC. HEVC = same quality at ~half the size, but not everyone can play it (Copy for Discord fixes that). AV1 = smallest (RX 9000 / RTX 40+).",
                   self.q_codec)
         self.q_rc = Segmented([("vbr", "Variable bitrate"), ("cbr", "Constant bitrate"), ("cqp", "Constant quality")],
                               self.cfg.get("quality.rate_control"))
@@ -658,6 +658,13 @@ class SettingsView(QWidget):
         self.q_size.setObjectName("muted")
         self.q_size.setWordWrap(True)
         c.add(self.q_size)
+        v.addWidget(c)
+
+        c = Card("Copy for Discord", "Right-click a clip and pick Copy for Discord: you get a copy that plays for everyone and "
+                                     "fits Discord's upload limit. The original stays as it is.")
+        c.add_row("Your Discord plan", "Bigger uploads look better.",
+                  combo([(10, "Free (10 MB)"), (50, "Nitro Basic (50 MB)"), (500, "Nitro (500 MB)")],
+                        self.cfg.get("app.discord_mb"), lambda d: self.cfg.set("app.discord_mb", d)))
         v.addWidget(c)
 
         c = Card("Encoder")

@@ -1,16 +1,18 @@
 """Main window: sidebar, status, hotkey bar, pages, tray."""
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSize, QRectF
+from PySide6.QtCore import Qt, QTimer, QSize, QRectF, QMimeData, QUrl
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QAction, QLinearGradient, QPainterPath
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QStackedWidget,
                                QSystemTrayIcon, QMenu, QApplication, QFrame, QProgressBar, QButtonGroup, QScrollArea,)
 
+from ..core import share
 from ..core.config import APP_NAME
 from . import widgets as W
 from .theme import palette, stylesheet, _mix
@@ -19,6 +21,8 @@ from .library_view import LibraryView, human_size, human_dur
 from .editor_view import EditorView
 from .settings_view import SettingsView
 from .review_view import ReviewView
+
+log = logging.getLogger("clipvault")
 
 
 def promote_tray_icon() -> bool:
@@ -113,6 +117,7 @@ class MainWindow(QMainWindow):
         self.resize(1560, 940)
         self.setMinimumSize(1100, 680)
         self._quitting = False
+        self._sharing = False
         self._tray_hint_shown = False
         self._build()
         W.style_title_bar(self, W.P["panel"])  # same color as the sidebar and top bar
@@ -475,9 +480,43 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def toast(self, title, sub="", error=False, action=None):
-        if self.ctl.cfg.get("alerts.toast", True) or error or action:
-            self.toast_w.show_msg(title, sub, error, action)
+    def toast(self, title, sub="", error=False, action=None, ms=0):
+        if self.ctl.cfg.get("alerts.toast", True) or error or action or ms:
+            self.toast_w.show_msg(title, sub, error, action, ms)
+
+    def copy_for_discord(self, items: list[dict]):
+        """Put copies on the clipboard that play for everyone and fit Discord's upload limit."""
+        if self._sharing:
+            self.toast("Still working on the last one", "It's ready in a moment", ms=4000)
+            return
+        self._sharing = True
+        limit, lib = float(self.ctl.cfg.get("app.discord_mb", 10)), self.ctl.library
+        self.toast("Getting it ready for Discord…", "You can keep using ClipVault", ms=3_600_000)
+
+        def work():
+            files, err = [], ""
+            try:
+                for it in items:
+                    hdr = "" if it["kind"] == "screenshot" else lib._transfer(it)
+                    files.append(it["path"] if it["kind"] == "screenshot"
+                                 else str(share.make(it, limit, hdr, lib._white() if hdr else 203.0)))
+            except share.TooLong:
+                err = f"It's too long to fit in {limit:.0f} MB. Open it, cut out the best part and share that."
+            except Exception as e:
+                log.exception("copy for Discord failed")
+                err = str(e)[:160]
+            W.ui_call(lambda: done(files, err))
+
+        def done(files, err):
+            self._sharing = False
+            if err:
+                self.toast("Couldn't make a Discord copy", err, error=True, ms=8000)
+                return
+            md = QMimeData()
+            md.setUrls([QUrl.fromLocalFile(f) for f in files])
+            QApplication.clipboard().setMimeData(md)
+            self.toast("Ready for Discord", "Click your chat and press Ctrl+V", ms=8000)
+        threading.Thread(target=work, daemon=True, name="Discord").start()
 
     def trash(self, ids: list[str]):
         """Move to trash. No "are you sure": it can be undone, right there or later from Trash."""

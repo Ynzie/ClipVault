@@ -1182,7 +1182,8 @@ class EditorView(QWidget):
         self.save_fast.setEnabled(True)
         self._style_changed()
         if ok:
-            self.window().toast("Clip saved", out.name)
+            self.window().toast("Clip saved", out.name,
+                                action=("Copy for Discord", lambda: self.window().copy_for_discord([new])) if new else None)
             if self.item and new:
                 self.item["session_id"] = self.item.get("session_id") or new.get("session_id")
             self._fill_session()
