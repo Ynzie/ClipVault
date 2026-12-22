@@ -516,9 +516,35 @@ def concat_command(list_file: Path, out: Path, audio_titles: list[str] | None = 
     return args + ["-f", "mp4", str(out)]
 
 
-def thumbnail_command(src: str, out_jpg: Path, at: float = 1.0) -> list[str]:
+HDR_TRANSFERS = ("smpte2084", "arib-std-b67")  # PQ (HDR10) and HLG
+
+
+def hdr_transfer(info: dict) -> str:
+    """The HDR curve a probed video uses ('' for normal video)."""
+    v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
+    return v.get("color_transfer") if v.get("color_transfer") in HDR_TRANSFERS else ""
+
+
+def picture_filter(size: str = "", hdr: str = "", white: float = 203.0, jpeg: bool = True) -> str:
+    """Filter chain for a still picture of a video (thumbnail, hover strip, saved frame).
+
+    Pictures are plain sRGB, so an HDR frame has to be converted: saved as it is, it looks grey and washed out.
+    white: how bright (nits) normal white is in the recording; highlights above it roll off. On the CPU: it's one
+    small frame, and a PC without working Vulkan has to show the library too.
+    """
+    vf = [size] if size else []
+    if hdr and has_filter("zscale") and has_filter("tonemap"):
+        vf += [f"zscale=tin={hdr}:pin=bt2020:min=bt2020nc:rin=limited:t=linear:p=bt709:npl={white:.0f}",
+               "format=gbrpf32le", "tonemap=mobius:param=0.8:desat=0:peak=8",
+               "zscale=tin=linear:t=iec61966-2-1:p=bt709:m=gbr:r=full", "format=gbrp"]
+    if jpeg:  # JPEG's own color matrix (BT.601): with the video's (BT.709) reds and greens come out slightly off
+        vf += ["scale=out_color_matrix=bt601:out_range=pc", "format=yuvj420p"]
+    return ",".join(vf)
+
+
+def thumbnail_command(src: str, out_jpg: Path, at: float = 1.0, hdr: str = "", white: float = 203.0) -> list[str]:
     return [ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-ss", f"{max(0.0, at):.2f}", "-i", src,
-            "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", str(out_jpg)]
+            "-frames:v", "1", "-vf", picture_filter("scale=480:-2", hdr, white), "-q:v", "4", str(out_jpg)]
 
 
 def waveform_command(src: str, stream: int = 0, rate: int = 2000, start: float | None = None,

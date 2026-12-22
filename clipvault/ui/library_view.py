@@ -12,14 +12,20 @@ from PySide6.QtCore import Qt, Signal, QSize, QRectF, QUrl, QMimeData, QPoint, Q
 from PySide6.QtGui import QPainter, QColor, QPixmap, QFont, QPainterPath, QDesktopServices, QFontMetrics, QPen
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox, QPushButton,
                                QListWidget, QListWidgetItem, QStyledItemDelegate, QStyle, QMenu, QListView,
-                               QFileDialog, QInputDialog, QMessageBox, QApplication, QAbstractItemView)
+                               QFileDialog, QInputDialog, QApplication, QAbstractItemView, QSizePolicy)
 
 from ..core.library import nice_title
 from . import widgets as W
 from .widgets import P, icon
 from .theme import _mix as mix
 
-CARD_W, CARD_H, THUMB_H = 300, 236, 169
+CARD_W = 300  # at least; cards grow to fill the row
+CARD_TEXT_H = 67
+
+
+def thumb_height(card_w: float) -> int:
+    """Height of a card's 16:9 picture (+ its margin)."""
+    return round((card_w - 12) * 9 / 16) + 1
 SOURCE_LABEL = {"medal": "MEDAL", "nvidia": "NVIDIA", "obs": "OBS"}
 
 
@@ -67,7 +73,7 @@ class Delegate(QStyledItemDelegate):
 
     def sizeHint(self, opt, idx):
         s = idx.data(Qt.SizeHintRole)
-        return s if isinstance(s, QSize) else QSize(CARD_W, CARD_H)
+        return s if isinstance(s, QSize) else self.view.card_size()
 
     def paint_header(self, p: QPainter, opt, h: dict):
         p.save()
@@ -160,12 +166,13 @@ class Delegate(QStyledItemDelegate):
         if sel:
             p.setPen(QPen(QColor(P["accent"]), 2))
             p.drawPath(path)
-        tr = QRectF(r.left(), r.top(), r.width(), THUMB_H - 6)
+        tr = Grid.thumb_rect(opt.rect)
         tp = QPainterPath()
         tp.addRoundedRect(tr, 10, 10)
-        tp.addRect(QRectF(tr.left(), tr.bottom() - 10, tr.width(), 10))
+        square = QPainterPath()  # (round at the top only)
+        square.addRect(QRectF(tr.left(), tr.bottom() - 12, tr.width(), 12))
         p.save()
-        p.setClipPath(tp.simplified())
+        p.setClipPath(tp.united(square))
         p.fillRect(tr, QColor(mix(P["panel"], "#ffffff", 0.03)))
         pm = self.pix(it.get("thumb"))
         scrub = self.view.scrub if self.view.scrub and self.view.scrub[0] == it["id"] else None
@@ -293,6 +300,7 @@ class Grid(QListWidget):
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragOnly)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)  # (its track is invisible; the row width never changes)
         self.verticalScrollBar().setSingleStep(24)
         self.delegate = Delegate(self)
         self.setItemDelegate(self.delegate)
@@ -301,9 +309,20 @@ class Grid(QListWidget):
     def _header_size(self) -> QSize:
         return QSize(max(CARD_W, self.viewport().width() - 14), 46)
 
+    def card_size(self) -> QSize:
+        """Cards share the whole row, so there's no empty strip on the right."""
+        gap = self.spacing()
+        room = self.viewport().width() - gap - 2
+        w = max(CARD_W, room // max(1, room // (CARD_W + gap)) - gap)
+        return QSize(w, thumb_height(w) + CARD_TEXT_H)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if self.headers:
+        if e.size().width() == e.oldSize().width():
+            return
+        if not self.headers:
+            self.doItemsLayout()
+        else:
             hs = self._header_size()
             for n in range(self.count()):
                 li = self.item(n)
@@ -332,7 +351,6 @@ class Grid(QListWidget):
                     li.setFlags(Qt.ItemIsEnabled)  # not selectable / draggable
                     li.setSizeHint(hs)
                 else:
-                    li.setSizeHint(QSize(CARD_W, CARD_H))
                     li.setToolTip(it["path"])
                 self.addItem(li)
                 if it["id"] in sel:
@@ -351,7 +369,7 @@ class Grid(QListWidget):
     @staticmethod
     def thumb_rect(rect) -> QRectF:
         r = QRectF(rect).adjusted(6, 6, -6, -6)
-        return QRectF(r.left(), r.top(), r.width(), THUMB_H - 6)
+        return QRectF(r.left(), r.top(), r.width(), thumb_height(QRectF(rect).width()) - 1)
 
     def mouseMoveEvent(self, e):
         # a press we handled ourselves (circle tick) must not reach Qt: it would treat the move as a drag-select
@@ -460,6 +478,7 @@ class LibraryView(QWidget):
         v.setSpacing(12)
 
         head = QHBoxLayout()
+        head.setSpacing(10)
         self.title = QLabel("All media")
         self.title.setObjectName("h1")
         head.addWidget(self.title)
@@ -478,7 +497,7 @@ class LibraryView(QWidget):
         tools.setContentsMargins(0, 0, 0, 0)
         self._tools_below = False
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search clips, games…")
+        self.search.setPlaceholderText("Search")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(110)
         self.search.setMaximumWidth(220)
@@ -509,6 +528,8 @@ class LibraryView(QWidget):
         fold.setToolTip("Open capture folder")
         fold.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ctl.cfg.storage))))
         tools.addWidget(fold)
+        for b in (imp, fold):
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         head.addWidget(self._tools)
         v.addLayout(head)
 
@@ -817,8 +838,7 @@ class LibraryView(QWidget):
         elif action == "delete":
             self._delete_forever(items)
         elif action == "trash":
-            lib.trash(ids)
-            self.window().toast(f"Moved {len(ids)} to trash", "Restore them from Trash, or empty it to free the space")
+            self.window().trash(ids)
         self._clear_selection()
         self.refresh()
 
@@ -868,7 +888,7 @@ class LibraryView(QWidget):
             m.addAction(icon("trash", P["danger"]), "Delete forever", lambda: self._delete_forever(items))
         else:
             m.addAction(icon("close"), "Remove from ClipVault (keep the file)", lambda: self._forget(items))
-            m.addAction(icon("trash", P["danger"]), "Move to trash", lambda: lib.trash([i["id"] for i in items]))
+            m.addAction(icon("trash", P["danger"]), "Move to trash", lambda: self.window().trash([i["id"] for i in items]))
         m.exec(self.grid.mapToGlobal(pos))
 
     def keyPressEvent(self, e):
@@ -879,7 +899,7 @@ class LibraryView(QWidget):
             if self.view == "trash":
                 self._delete_forever(sel)
             else:
-                self.ctl.library.trash([i["id"] for i in sel])
+                self.window().trash([i["id"] for i in sel])
         elif e.key() in (Qt.Key_Return, Qt.Key_Enter) and sel:
             self._open(sel[0])
         elif e.key() == Qt.Key_C and e.modifiers() & Qt.ControlModifier and sel:
@@ -900,16 +920,16 @@ class LibraryView(QWidget):
 
     def _forget(self, items):
         n = len(items)
-        if QMessageBox.question(self, "Remove from ClipVault",
-                                f"Remove {n} item(s) from ClipVault?\n\nThe files stay on your drive and won't be "
-                                "linked again (re-add them with Import).") == QMessageBox.Yes:
+        if W.ask(self, "Hide this from ClipVault?" if n == 1 else f"Hide these {n} from ClipVault?",
+                 "The files stay on your drive. To get them back here later, use Import.", "Hide", danger=False):
             self.ctl.library.forget([i["id"] for i in items])
 
     def _delete_forever(self, items):
         linked = sum(1 for i in items if i.get("linked"))
-        extra = f"\n\n{linked} of these are linked recordings (Medal/NVIDIA/OBS) — their files are deleted too." if linked else ""
-        if QMessageBox.question(self, "Delete forever", f"Permanently delete {len(items)} file(s) from disk?{extra}") \
-                == QMessageBox.Yes:
+        n = len(items)
+        extra = f"\n\n{linked} of them came from another app (Medal, NVIDIA, OBS): those files are deleted too." if linked else ""
+        if W.ask(self, "Delete this forever?" if n == 1 else f"Delete these {n} forever?",
+                 f"The file{'s are' if n > 1 else ' is'} removed from your PC. This can't be undone.{extra}", "Delete forever"):
             failed = self.ctl.library.delete_forever([i["id"] for i in items])
             if failed:
                 self.window().toast("Some files couldn't be deleted",

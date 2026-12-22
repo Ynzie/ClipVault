@@ -1,6 +1,10 @@
 """Color themes + global stylesheet."""
 from __future__ import annotations
 
+from pathlib import Path
+
+_ASSETS = (Path(__file__).resolve().parents[1] / "assets").as_posix()
+
 THEMES = {
     # key: (label, accent, accent2, bg, panel)
     "ynzie":   ("Cotton Candy", "#ff7ac8", "#7fd6ff", "#0b0b10", "#14141c"),
@@ -107,7 +111,7 @@ QPushButton#ghost:hover {{ color: {p['text']}; background: {p['panel3']}; }}
 QPushButton#rec {{ background: {_alpha(p['rec'], .15)}; color: {p['rec']}; border: 1px solid {_alpha(p['rec'], .5)}; }}
 QPushButton#rec:hover {{ background: {_alpha(p['rec'], .25)}; }}
 QPushButton#chip {{ background: {_sheen(_mix(p['panel'], '#ffffff', .03), .6)}; border: 1px solid {EDGE};
-    border-top-color: {TOP}; border-radius: 15px; padding: 4px 12px; color: {p['muted']}; font-weight: 600; }}
+    border-top-color: {TOP}; border-radius: 13px; padding: 4px 12px; min-height: 20px; color: {p['muted']}; font-weight: 600; }}
 QPushButton#chip:hover {{ color: {p['text']}; }}
 QPushButton#chip:checked {{ background: {_accent_glass(chip_on, .28)}; color: {p['on_accent']};
     border: 1px solid rgba(255,255,255,0.22); border-top-color: rgba(255,255,255,0.4); }}
@@ -123,7 +127,17 @@ QComboBox {{ background: {_sheen(_mix(p['panel'], '#ffffff', .05), .7)}; border:
     border-radius: 9px; padding: 6px 9px; selection-background-color: {p['accent']}; selection-color: #000; }}
 QComboBox:hover {{ border-color: rgba(255,255,255,0.18); border-top-color: rgba(255,255,255,0.34); }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus {{ border-color: {p['accent']}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url("{_ASSETS}/arrow_down.png"); width: 12px; height: 12px; }}
+QSpinBox, QDoubleSpinBox {{ padding-right: 24px; }}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 22px;
+    border: none; background: transparent; margin-top: 2px; }}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 22px;
+    border: none; background: transparent; margin-bottom: 2px; }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+    background: {p['panel3']}; }}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url("{_ASSETS}/arrow_up.png"); width: 10px; height: 10px; }}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url("{_ASSETS}/arrow_down.png"); width: 10px; height: 10px; }}
 QComboBox QAbstractItemView {{ background: {p['panel2']}; border: 1px solid {p['border']}; selection-background-color: {p['accent_soft']}; outline: none; padding: 4px; }}
 QPlainTextEdit {{ font-family: Consolas, "Cascadia Mono", monospace; font-size: 8.5pt; }}
 

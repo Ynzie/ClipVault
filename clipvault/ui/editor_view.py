@@ -1196,10 +1196,13 @@ class EditorView(QWidget):
         out = self.ctl.library.folder("screenshot", self.item.get("game")) / \
             f"{Path(self.item['path']).stem} @ {tc(t).replace(':', '-')}.png"
         src, game = self.item["path"], self.item.get("game")
+        lib, item = self.ctl.library, self.item
 
         def work():
+            hdr = lib._transfer(item)
+            vf = ff.picture_filter("", hdr, lib._white(), jpeg=False) if hdr else ""
             r = ff.run([ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", src,
-                        "-frames:v", "1", str(out)], timeout=60)
+                        "-frames:v", "1", *(["-vf", vf] if vf else []), str(out)], timeout=60)
             if r.returncode == 0:
                 self.ctl.library.add(out, "screenshot", game, seen=True)
                 W.ui_call(lambda: self.window().toast("Screenshot saved", out.name))

@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import ffmpeg as ff
+from . import hdr as hdrmod
 from .config import load_json, save_json
 
 log = logging.getLogger("clipvault.library")
@@ -35,7 +36,7 @@ GENERIC_PARTS = {"clips", "sessions", "screenshots", "videos", "recordings", "ca
                  "medal", "obs", "nvidia", "shadowplay", "geforce", "radeon", "radeon relive", "amd",
                  "xbox game bar", "game bar", "clipvault"}
 LONG_SECONDS = 600
-THUMB_V = 2  # bump to redo thumbnails (v2: skip black loading screens)
+THUMB_V = 3  # bump to redo thumbnails (v2: skip black loading screens, v3: HDR videos in their real colors)
 
 
 def _dark(jpg: Path) -> bool:
@@ -282,9 +283,12 @@ class Library:
         upd = {}
         if (it["kind"] != "screenshot" and it.get("duration") and it.get("thumb") and thumb.exists()
                 and it.get("thumb_v", 0) < THUMB_V):
-            # already probed: only redo the thumbnail if it's a black frame
-            if _dark(thumb):
-                self._make_thumb(p, thumb, it["duration"], it["kind"])
+            # already probed: only redo the thumbnail if it's a black frame or an HDR one with washed-out colors
+            hdr = self._transfer(it)
+            if hdr or (it.get("thumb_v", 0) < 2 and _dark(thumb)):
+                self._make_thumb(p, thumb, it["duration"], it["kind"], hdr)
+                if hdr:
+                    self.strip_path(item_id).unlink(missing_ok=True)  # (made again when you hover)
             with self._lock:
                 it["thumb_v"] = THUMB_V
             self.save()
@@ -313,7 +317,8 @@ class Library:
             upd["duration"] = dur
             upd["probe_fail"] = 0
             kind = ("session" if dur >= LONG_SECONDS else "clip") if it.get("linked") else it["kind"]
-            self._make_thumb(p, thumb, dur, kind)
+            upd["transfer"] = ff.hdr_transfer(info) or ("smpte2084" if it.get("hdr") == "hdr10" else "")
+            self._make_thumb(p, thumb, dur, kind, upd["transfer"])
             upd["thumb_v"] = THUMB_V
             upd["audio_tracks"] = [track_title(st, i) for i, st in
                                    enumerate(x for x in info.get("streams", []) if x.get("codec_type") == "audio")]
@@ -333,12 +338,32 @@ class Library:
         self.save()
         self._emit("library_changed", item_id)
 
-    def _make_thumb(self, src: str, thumb: Path, dur: float, kind: str):
+    def _transfer(self, it: dict) -> str:
+        """The HDR curve of a video in the library ('' = normal video)."""
+        if it.get("transfer") is None:  # (added by a version that didn't note it)
+            if it.get("hdr") == "hdr10":
+                t = "smpte2084"
+            elif it.get("codec") in ("hevc", "av1", "vp9"):  # nothing else is used for HDR: no need to look
+                t = ff.hdr_transfer(ff.probe(it["path"], low_priority=True))
+            else:
+                t = ""
+            with self._lock:
+                it["transfer"] = t
+        return it["transfer"]
+
+    def _white(self) -> float:
+        """How bright normal white is in this PC's HDR recordings."""
+        h = self.cfg.get("hdr")
+        state = next((d for d in hdrmod.query_displays() if d.hdr_enabled), None) if h.get("auto_white", True) else None
+        return hdrmod.white_nits(h, state)
+
+    def _make_thumb(self, src: str, thumb: Path, dur: float, kind: str, hdr: str = ""):
         """Grab a frame; if it's black (loading screen / fade), try further in. Keeps the best one found."""
+        white = self._white() if hdr else 0.0
         for n, at in enumerate(thumb_points(dur, kind)):
             try:
                 tmp = thumb.with_name(thumb.stem + ".try.jpg")
-                ff.run(ff.thumbnail_command(src, tmp, at), timeout=120, low_priority=True)
+                ff.run(ff.thumbnail_command(src, tmp, at, hdr, white), timeout=120, low_priority=True)
                 if not tmp.exists():
                     continue
                 if n == 0 or not thumb.exists() or not _dark(tmp):
@@ -632,12 +657,14 @@ class Library:
         tmp = self.thumbs / f".{item_id}.strip"
         tmp.mkdir(exist_ok=True)
         frames = []
+        hdr = self._transfer(it)
+        vf = ff.picture_filter("scale=320:180:force_original_aspect_ratio=increase,crop=320:180", hdr,
+                               self._white() if hdr else 0.0)
         try:
             for k in range(n):
                 f = tmp / f"{k:02d}.jpg"
                 ff.run([ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-ss", f"{dur * (k + 0.5) / n:.2f}",
-                        "-i", it["path"], "-frames:v", "1", "-vf", "scale=320:180:force_original_aspect_ratio=increase,"
-                        "crop=320:180", "-q:v", "5", str(f)], timeout=60, low_priority=True)
+                        "-i", it["path"], "-frames:v", "1", "-vf", vf, "-q:v", "5", str(f)], timeout=60, low_priority=True)
                 if f.exists():
                     frames.append(f)
             if len(frames) < 2:

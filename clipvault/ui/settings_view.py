@@ -382,7 +382,7 @@ class SettingsView(QWidget):
                         self.cfg.get("recording.mode"))
         seg.changed.connect(lambda k: self.cfg.set("recording.mode", k))
         c.add(seg)
-        note = QLabel("Auto starts the replay buffer when a game is detected and stops 30 s after you leave it. "
+        note = QLabel("Auto starts when you open a game and stops 30 s after you leave it. "
                       "Always on records your desktop too (good for VR mirror windows).")
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -400,12 +400,12 @@ class SettingsView(QWidget):
                   toggle(self.cfg, "recording.long_press_split"))
         v.addWidget(c)
 
-        c = Card("Clip buffer")
+        c = Card("Clip length")
         lens = Segmented([(str(s), l) for s, l in ((15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"))],
                          str(self.cfg.get("recording.clip_seconds")))
         lens.changed.connect(lambda k: self.cfg.set("recording.clip_seconds", int(k)))
         c.add_row("Clip length", "How much the clip hotkey saves.", lens)
-        c.add_row("Keep in buffer", "Extra history on disk so you can grab longer moments from the editor later.",
+        c.add_row("Keep ready", "How far back you can still save a clip.",
                   combo([(120, "2 minutes"), (300, "5 minutes"), (600, "10 minutes"), (1200, "20 minutes")],
                         self.cfg.get("recording.buffer_seconds"), lambda d: self.cfg.set("recording.buffer_seconds", d)))
         v.addWidget(c)
@@ -962,6 +962,7 @@ class SettingsView(QWidget):
         self.gate_state.setObjectName("muted")
         c.add(self.gate_state)
         lrow = QHBoxLayout()
+        lrow.setSpacing(12)
         self.listen_btn = QPushButton(" Listen to my mic")
         self.listen_btn.setCheckable(True)
         self.listen_btn.setIcon(icon("volume"))
@@ -1111,7 +1112,7 @@ class SettingsView(QWidget):
             if au.mic.error:
                 self.gate_state.setText(f"⚠ Mic error: {au.mic.error}")
             else:
-                self.gate_state.setText("● Transmitting" if g.is_open else "○ Muted (below the line)")
+                self.gate_state.setText("● Hearing you" if g.is_open else "○ Muted (below the line)")
                 self.gate_state.setStyleSheet(f"color: {P['ok'] if g.is_open else P['muted']};")
         else:
             self.sens.set_level(-90, False)

@@ -1061,7 +1061,7 @@ class Recorder:
     def clip(self, seconds: int | None = None):
         """Save the last N seconds. Runs in a background thread; emits clip_saved / error."""
         if self.state != "buffering" and not self.segments and not self.sessions:
-            self.events.emit("toast", ("Not recording", "Start the buffer (or launch a game) before clipping."))
+            self.events.emit("toast", ("Not recording yet", "Open a game or press Start, then try again."))
             self.alerts.play("error")
             self._overlay("error", "Not recording", "Nothing to clip yet")
             return

@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, Qt, Signal, QRectF, QPointF, QPropertyAnimat
 from PySide6.QtGui import (QColor, QPainter, QFont, QIcon, QPixmap, QPen, QLinearGradient, QKeySequence,
                            QPainterPath, QFontDatabase)
 from PySide6.QtWidgets import (QWidget, QAbstractButton, QHBoxLayout, QVBoxLayout, QLabel, QFrame, QLineEdit,
-                               QPushButton, QSizePolicy, QButtonGroup, QSlider, QGridLayout)
+                               QPushButton, QSizePolicy, QButtonGroup, QSlider, QGridLayout, QDialog)
 
 P: dict = {}  # current palette, set by MainWindow
 
@@ -140,11 +140,20 @@ class Toggle(QAbstractButton):
 
 
 # ----------------------------------------------------------------------------- layout helpers
+class _CardLayout(QVBoxLayout):
+    """Rows put into a card would inherit its zero spacing (buttons touching each other): give them a gap."""
+
+    def addLayout(self, lay, stretch: int = 0):
+        if lay.spacing() < 0:
+            lay.setSpacing(8)
+        super().addLayout(lay, stretch)
+
+
 class Card(QFrame):
     def __init__(self, title: str = "", subtitle: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("card")
-        self.lay = QVBoxLayout(self)
+        self.lay = _CardLayout(self)
         self.lay.setContentsMargins(18, 14, 18, 14)
         self.lay.setSpacing(0)
         if title:
@@ -395,6 +404,8 @@ class HotkeyEdit(QPushButton):
 def kbd(text: str) -> QLabel:
     lab = QLabel(text)
     lab.setObjectName("kbd")
+    lab.setAlignment(Qt.AlignCenter)
+    lab.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     return lab
 
 
@@ -465,7 +476,7 @@ class SensitivityMeter(QWidget):
 
     def __init__(self, threshold: float = -45.0, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(54)
+        self.setMinimumHeight(64)
         self.setMinimumWidth(320)
         self.setCursor(Qt.SizeHorCursor)
         self.threshold = threshold
@@ -487,7 +498,7 @@ class SensitivityMeter(QWidget):
         self.update()
 
     def _bar(self) -> QRectF:
-        return QRectF(8, 18, self.width() - 16, 14)
+        return QRectF(8, 27, self.width() - 16, 14)  # (above it: the dB value, then the handle)
 
     def _x_to_db(self, x: float) -> float:
         b = self._bar()
@@ -556,14 +567,52 @@ class SensitivityMeter(QWidget):
             p.drawText(QRectF(x - 20, b.bottom() + (18 if self.markers else 4), 40, 12), Qt.AlignCenter, f"{d}")
 
 
+def ask(parent, title: str, text: str, yes: str, danger: bool = True) -> bool:
+    """"Are you sure?" with buttons that say what they do. Enter and Esc = Cancel, so nothing happens by accident."""
+    d = QDialog(parent)
+    d.setWindowTitle(title)
+    v = QVBoxLayout(d)
+    v.setContentsMargins(26, 22, 26, 20)
+    v.setSpacing(8)
+    t = QLabel(title)
+    t.setObjectName("h2")
+    t.setWordWrap(True)
+    v.addWidget(t)
+    s = QLabel(text)
+    s.setObjectName("muted")
+    s.setWordWrap(True)
+    v.addWidget(s)
+    v.addSpacing(12)
+    h = QHBoxLayout()
+    h.setSpacing(10)
+    cancel, ok = QPushButton("Cancel"), QPushButton(yes)
+    ok.setObjectName("danger" if danger else "primary")
+    for b, fn in ((cancel, d.reject), (ok, d.accept)):
+        b.setMinimumHeight(36)
+        b.setAutoDefault(b is cancel)
+        b.clicked.connect(fn)
+        h.addWidget(b, 1)
+    v.addLayout(h)
+    cancel.setDefault(True)
+    cancel.setFocus()
+    d.setFixedWidth(420)
+    v.setSizeConstraint(QVBoxLayout.SetMinimumSize)
+    try:
+        return d.exec() == QDialog.Accepted
+    finally:
+        d.deleteLater()
+
+
 class Toast(QFrame):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("card")
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(14, 10, 16, 10)
+        lay.setSpacing(12)
         self.ic = glyph_label("check", 16, P.get("accent"))
+        self.ic.setFixedSize(20, 20)
+        self.ic.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.ic)
         col = QVBoxLayout()
         col.setSpacing(0)
@@ -573,22 +622,39 @@ class Toast(QFrame):
         self.s.setObjectName("muted")
         col.addWidget(self.t)
         col.addWidget(self.s)
-        lay.addLayout(col)
+        lay.addLayout(col, 1)
+        self.btn = QPushButton()
+        self.btn.clicked.connect(self._act)
+        lay.addWidget(self.btn)
+        self._action = None
         self.hide()
         self._timer = QTimer(self, singleShot=True, timeout=self.hide)
 
-    def show_msg(self, title: str, sub: str = "", error=False):
+    def _act(self):
+        fn, self._action = self._action, None
+        self.hide()
+        if fn:
+            fn()
+
+    def show_msg(self, title: str, sub: str = "", error=False, action: tuple | None = None):
+        """action: (button text, what it does), e.g. Undo."""
+        self._action = action[1] if action else None
+        self.btn.setVisible(bool(action))
+        if action:
+            self.btn.setText(action[0])
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, not action)  # (plain ones never get in the way)
         self.t.setText(title)
         self.s.setText(sub)
         self.s.setVisible(bool(sub))
         self.ic.setText(G["info" if error else "check"] if icon_font_family() else "")
-        self.ic.setStyleSheet(f"color: {P.get('danger' if error else 'accent')}; background: transparent;")
+        self.ic.setStyleSheet(f"color: {P.get('danger' if error else 'accent')}; background: transparent; "
+                              f"font-family: '{icon_font_family() or 'Segoe UI'}'; font-size: 16px;")
         self.adjustSize()
         par = self.parentWidget()
         self.move(par.width() - self.width() - 24, par.height() - self.height() - 24)
         self.raise_()
         self.show()
-        self._timer.start(4500 if error else 2600)
+        self._timer.start(8000 if action else 4500 if error else 2600)
 
 
 def audio_output(parent):

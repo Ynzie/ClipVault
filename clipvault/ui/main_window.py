@@ -9,12 +9,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QSize, QRectF
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QAction, QLinearGradient, QPainterPath
 from PySide6.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QStackedWidget,
-                               QSystemTrayIcon, QMenu, QApplication, QFrame, QProgressBar, QButtonGroup, QScrollArea,
-                               QMessageBox)
+                               QSystemTrayIcon, QMenu, QApplication, QFrame, QProgressBar, QButtonGroup, QScrollArea,)
 
 from ..core.config import APP_NAME
 from . import widgets as W
-from .theme import palette, stylesheet
+from .theme import palette, stylesheet, _mix
 from .widgets import icon, kbd
 from .library_view import LibraryView, human_size, human_dur
 from .editor_view import EditorView
@@ -52,7 +51,7 @@ def promote_tray_icon() -> bool:
     return found
 
 
-def app_icon(p: dict, size=256) -> QIcon:
+def app_icon(p: dict, size=256, recording=False) -> QIcon:
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     g = QPainter(pm)
@@ -73,6 +72,11 @@ def app_icon(p: dict, size=256) -> QIcon:
     tri.lineTo(size * .44, size * .63)
     tri.closeSubpath()
     g.fillPath(tri, QColor(p["accent"]))
+    if recording:  # a red dot in the corner: one look at the taskbar tells you
+        g.setBrush(QColor("#0b0b10"))
+        g.drawEllipse(QRectF(size * .52, size * .52, size * .48, size * .48))
+        g.setBrush(QColor(p["rec"]))
+        g.drawEllipse(QRectF(size * .58, size * .58, size * .36, size * .36))
     g.end()
     return QIcon(pm)
 
@@ -93,7 +97,7 @@ class _TopBar(QWidget):
         room = self.width() - m.left() - m.right() - 150  # (150: the mic state on the right)
         gap = self.layout().spacing()
         for b in self.entries:
-            room -= b.minimumWidth() + gap
+            room -= b.width() + gap
             b.setVisible(room >= 0)
 
 
@@ -194,7 +198,7 @@ class MainWindow(QMainWindow):
         self._build("settings")
         W.style_title_bar(self, W.P["panel"])  # same color as the sidebar and top bar
         self.settings.show_page("look")
-        self.tray.setIcon(app_icon(W.P))
+        self._update_status()  # (and the tray icon)
 
     def _sidebar(self) -> QWidget:
         P = W.P
@@ -216,15 +220,15 @@ class MainWindow(QMainWindow):
         v.addSpacing(10)
 
         # status card (keeps its height: on a short window the lists below scroll instead)
-        card = QFrame()
-        card.setObjectName("card")
+        card = self.status_card = QFrame()
+        card.setObjectName("status")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(14, 12, 14, 12)
         cv.setSpacing(6)
         row = QHBoxLayout()
         self.dot = QLabel("●")
         self.state_lbl = QLabel("Waiting for game")
-        self.state_lbl.setStyleSheet("font-weight: 700;")
+        self.state_lbl.setStyleSheet("font-weight: 700; font-size: 11.5pt;")
         row.addWidget(self.dot)
         row.addWidget(self.state_lbl, 1)
         cv.addLayout(row)
@@ -232,21 +236,26 @@ class MainWindow(QMainWindow):
         self.game_lbl = QLabel()
         self.game_lbl.setObjectName("muted")
         grow.addWidget(self.game_lbl, 1)
-        self.notgame_btn = QPushButton("Not a game")
+        self.notgame_btn = QPushButton("Not a game?")
         self.notgame_btn.setObjectName("ghost")
         self.notgame_btn.setToolTip("ClipVault mistook this app for a game — stop recording it and never detect it again")
         self.notgame_btn.clicked.connect(self._confirm_not_a_game)
         grow.addWidget(self.notgame_btn)
         cv.addLayout(grow)
-        self.pipe_lbl = QLabel()
-        self.pipe_lbl.setObjectName("faint")
-        self.pipe_lbl.setWordWrap(True)
-        cv.addWidget(self.pipe_lbl)
+        self.hint_lbl = QLabel()
+        self.hint_lbl.setObjectName("muted")
+        self.hint_lbl.setStyleSheet("font-size: 9pt;")
+        self.hint_lbl.setWordWrap(True)
+        cv.addWidget(self.hint_lbl)
+        cv.addSpacing(4)
         btns = QHBoxLayout()
+        btns.setSpacing(6)
         self.buf_btn = QPushButton()
         self.buf_btn.clicked.connect(self.ctl.toggle_buffer)
         self.long_btn = QPushButton()
         self.long_btn.clicked.connect(self.ctl.recorder.toggle_long_recording)
+        for b in (self.buf_btn, self.long_btn):
+            b.setStyleSheet("padding-left: 8px; padding-right: 8px;")
         btns.addWidget(self.buf_btn, 1)
         btns.addWidget(self.long_btn, 1)
         cv.addLayout(btns)
@@ -353,7 +362,9 @@ class MainWindow(QMainWindow):
             t = QLabel(label)
             t.setObjectName("muted")
             bl.addWidget(t)
-            b.setMinimumWidth(b.sizeHint().width() + 14 + len(label) * 7 + len(combo) * 7)
+            for w in b.findChildren(QLabel):
+                w.ensurePolished()  # (measure with the real font)
+            b.setFixedWidth(bl.sizeHint().width())
             b.setFixedHeight(34)
             b.clicked.connect(fn)
             h.addWidget(b)
@@ -385,7 +396,7 @@ class MainWindow(QMainWindow):
         m = QMenu()
         m.addAction("Open ClipVault", self.bring_up)
         m.addSeparator()
-        self.t_buf = m.addAction("Start buffer", self.ctl.toggle_buffer)
+        self.t_buf = m.addAction("Start recording", self.ctl.toggle_buffer)
         self.t_long = m.addAction("Start long recording", self.ctl.recorder.toggle_long_recording)
         m.addAction("Save clip now", self.ctl.recorder.clip)
         m.addSeparator()
@@ -397,18 +408,9 @@ class MainWindow(QMainWindow):
         name = self.ctl.games.current
         if not name:
             return
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Not a game?")
-        box.setText(f"Stop treating {name} as a game?")
-        box.setInformativeText("ClipVault stops recording it now, skips the post-game review, and won't detect it "
-                               "again. You can undo this in Settings → Recording → Games, under \"Never a game\".")
-        yes = box.addButton("Not a game", QMessageBox.DestructiveRole)
-        cancel = box.addButton("Cancel", QMessageBox.RejectRole)
-        box.setDefaultButton(cancel)  # Enter = Cancel, so it can't happen by accident
-        box.setEscapeButton(cancel)
-        box.exec()
-        if box.clickedButton() is yes and self.ctl.games.current == name:
+        if W.ask(self, f"{name} isn't a game?", "ClipVault stops recording it now and ignores it from now on. You can "
+                 "undo this in Settings → Recording → Games, under \"Never a game\".", "Not a game") \
+                and self.ctl.games.current == name:
             self.ctl.not_a_game()
 
     # ------------------------------------------------------------------ navigation
@@ -449,8 +451,8 @@ class MainWindow(QMainWindow):
                     self.library.set_view("album:" + " ".join(new.split())[:60])
 
         def delete():
-            if QMessageBox.question(self, "Delete album", f"Delete the album “{name}”?\n\nThe clips in it stay in "
-                                    "your library — only the album goes.") == QMessageBox.Yes:
+            if W.ask(self, f"Delete the album “{name}”?", "The clips in it stay in your library, only the album goes.",
+                     "Delete album"):
                 self.ctl.library.delete_album(name)
                 if self.library.view == "album:" + name:
                     self._nav("all")
@@ -473,46 +475,79 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def toast(self, title, sub="", error=False):
-        if self.ctl.cfg.get("alerts.toast", True) or error:
-            self.toast_w.show_msg(title, sub, error)
+    def toast(self, title, sub="", error=False, action=None):
+        if self.ctl.cfg.get("alerts.toast", True) or error or action:
+            self.toast_w.show_msg(title, sub, error, action)
+
+    def trash(self, ids: list[str]):
+        """Move to trash. No "are you sure": it can be undone, right there or later from Trash."""
+        ids = [i for i in ids if self.ctl.library.get(i)]
+        if ids:
+            self.ctl.library.trash(ids)
+            self.toast("Moved to trash" if len(ids) == 1 else f"Moved {len(ids)} to trash", "Changed your mind?",
+                       action=("Undo", lambda: self.ctl.library.restore(ids)))
 
     # ------------------------------------------------------------------ status
+    def _status(self) -> tuple[str, str, str, str]:
+        """(kind, headline, game line, what to do) for the status card, in plain words."""
+        r, cfg = self.ctl.recorder, self.ctl.cfg
+        game = self.ctl.games.current or r.game
+        key, long_key = cfg.get("hotkeys.clip"), cfg.get("hotkeys.long_recording")
+        secs = int(cfg.get("recording.clip_seconds", 60))
+        press = f"Press {key}" if key else "Click Clip at the top"
+        length = f"{secs} seconds" if secs < 60 else "minute" if secs == 60 else f"{secs / 60:g} minutes"
+        if r.long:
+            does = {"bookmark": "bookmarks a moment", "clip": "saves a clip", "both": "bookmarks and saves a clip"}.get(
+                cfg.get("recording.session_key", "bookmark"), "bookmarks a moment")
+            auto = bool(self.ctl.games.current and cfg.get("recording.full_session") and cfg.get("recording.mode") != "manual")
+            return ("rec", f"Recording  {human_dur(time.time() - r.long.start)}", r.game or r.long.game,
+                    f"Saving everything{' until you close the game' if auto else ''}." + (f" {key} {does}." if key else ""))
+        if r.state == "buffering":
+            return "rec", "Recording", r.game or "Your screen", f"{press} to save the last {length}."
+        if r.state == "starting":
+            return "wait", "Starting…", game or "", ""
+        if r.state == "error":
+            return "error", "Not recording", game or "", "Something went wrong. Press Start to try again."
+        if cfg.get("recording.mode") == "auto" and not game:
+            return "idle", "Not recording", "", "Starts by itself when you open a game."
+        return "idle", "Not recording", game or "", f"Press Start, or {long_key} to record everything." if long_key \
+            else "Press Start to record."
+
     def _update_status(self):
         P = W.P
         r = self.ctl.recorder
-        if r.long:
-            el = time.time() - r.long.start
-            self.state_lbl.setText(f"Long recording  {human_dur(el)}")
-            self.dot.setStyleSheet(f"color: {P['rec']};" if int(el) % 2 == 0 else f"color: {P['faint']};")
-        elif r.state == "buffering":
-            self.state_lbl.setText(f"Buffering · {int(min(r.buffered_seconds(), self.ctl.cfg.get('recording.buffer_seconds')))} s ready")
-            self.dot.setStyleSheet(f"color: {P['ok']};")
-        elif r.state == "starting":
-            self.state_lbl.setText("Starting capture…")
-            self.dot.setStyleSheet(f"color: {P['warn']};")
-        elif r.state == "error":
-            self.state_lbl.setText("Capture error")
-            self.dot.setStyleSheet(f"color: {P['danger']};")
-        else:
-            mode = self.ctl.cfg.get("recording.mode")
-            self.state_lbl.setText("Waiting for game" if mode == "auto" else "Not recording")
-            self.dot.setStyleSheet(f"color: {P['faint']};")
-        self.game_lbl.setText(f"🎮 {r.game}" if r.game else ("Desktop" if r.state == "buffering" else "Open a game to start"))
-        self.pipe_lbl.setText(r.status_line if r.state == "buffering" else "")
+        kind, head, game, hint = self._status()
+        self.state_lbl.setText(head)
+        self.game_lbl.setText(f"🎮 {game}" if game and game != "Your screen" else game)
+        self.game_lbl.setVisible(bool(game))
+        self.hint_lbl.setText(hint)
+        self.hint_lbl.setVisible(bool(hint))
         self.notgame_btn.setVisible(bool(self.ctl.games.current))
+        details = (r.last_error if kind == "error" else r.status_line if kind == "rec" else "") or ""
+        if details != self.status_card.toolTip():
+            self.status_card.setToolTip(details)
         buffering = r.state in ("buffering", "starting")
-        shown = (buffering, bool(r.long))
+        shown = (kind, buffering, bool(r.long))
         if shown != self._shown:  # (new icons and restyling cost real time on a slow PC: not every second)
             self._shown = shown
-            self.buf_btn.setText("Stop" if buffering else "Start")
+            col = {"rec": P["rec"], "wait": P["warn"], "error": P["warn"]}.get(kind)
+            self.dot.setStyleSheet(f"color: {col or P['faint']}; font-size: 13pt;")
+            self.status_card.setStyleSheet(
+                f"QFrame#status {{ background: {_mix(P['panel'], col, .10) if col else P['panel2']}; border-radius: 12px; "
+                f"border: 1px solid {_mix(P['panel'], col, .5) if col else P['border']}; }}")
+            # one obvious button at a time: while everything is being recorded, that's "stop and save"
+            self.buf_btn.setVisible(not r.long)
+            self.buf_btn.setText(" Stop" if buffering else " Start")
             self.buf_btn.setIcon(icon("stop" if buffering else "play"))
-            self.long_btn.setText("Stop rec" if r.long else "Long rec")
+            self.buf_btn.setToolTip("Stop recording" if buffering else "Keep the last minutes ready, so you can save a clip")
+            self.long_btn.setText("Stop and save" if r.long else "Record all")
+            self.long_btn.setToolTip("Save the recording now" if r.long else "One long video from now until you stop it")
             self.long_btn.setObjectName("rec" if r.long else "")
             self.long_btn.style().unpolish(self.long_btn)
             self.long_btn.style().polish(self.long_btn)
-            self.t_buf.setText("Stop buffer" if buffering else "Start buffer")
-            self.t_long.setText("Stop long recording" if r.long else "Start long recording")
+            self.t_buf.setText("Stop recording" if buffering else "Start recording")
+            self.t_long.setText("Stop and save the long recording" if r.long else "Record all (long recording)")
+            self.tray.setIcon(app_icon(P, recording=kind == "rec"))
         tip = f"ClipVault — {self.state_lbl.text()}" + (f" · {r.game}" if r.game else "")
         if tip != self.tray.toolTip():
             self.tray.setToolTip(tip)
@@ -524,7 +559,7 @@ class MainWindow(QMainWindow):
         elif mic and mic.gate is not None and r.state == "buffering":
             self.mic_ind.setToolTip("")
             on = mic.gate.is_open
-            self.mic_ind.setText("🎙 Mic: transmitting" if on else "🎙 Mic: gated")
+            self.mic_ind.setText("🎙 Mic: hearing you" if on else "🎙 Mic: quiet")
             self.mic_ind.setStyleSheet(f"color: {P['ok'] if on else P['faint']};")
         else:
             self.mic_ind.setText("")
@@ -591,6 +626,8 @@ class MainWindow(QMainWindow):
         self._refresh_counts()
         if self.stack.currentWidget() is self.library:
             self.library.refresh()
+        elif self.stack.currentWidget() is self.review:
+            self.review.refresh()
 
     # ------------------------------------------------------------------ events
     def _on_event(self, name, payload):
@@ -613,7 +650,8 @@ class MainWindow(QMainWindow):
         elif name in ("state", "status", "game", "long_recording"):
             self._update_status()
         elif name == "review":
-            self.review.load(payload)
+            if not self.review.load(payload):
+                return  # everything from that game is already gone: nothing to ask
             self.show_page("review")
             if payload.get("defer"):  # you're already in another game — don't steal focus
                 self.tray.showMessage("ClipVault", f"{payload['game']} session ready to review",

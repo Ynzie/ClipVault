@@ -96,6 +96,7 @@ class Controller(QObject):
                     self.recorder.start_long_recording()  # (starts capture itself, straight into the session file)
                 else:
                     self.recorder.start()
+                    self._tell_recording()  # (already running: "always" mode)
         else:
             run, self.game_run = self.game_run, None
             if run is not None:
@@ -108,7 +109,17 @@ class Controller(QObject):
             if run is not None:
                 threading.Thread(target=self._emit_review_when_ready, args=(run,), daemon=True).start()
 
+    def _tell_recording(self):
+        """Once per game: a pop-up over the game that ClipVault is recording it, and which key saves a clip."""
+        run, r = self.game_run, self.recorder
+        if run and r.state == "buffering" and not r.long and not run.get("told"):
+            run["told"] = True
+            key = self.cfg.get("hotkeys.clip")
+            r._overlay("start", "ClipVault is recording", (f"Press {key} to save a clip" if key else run["game"]))
+
     def _track_run(self, name, payload):
+        if name == "state":
+            self._tell_recording()
         run = self.game_run or getattr(self, "_closing_run", None)
         if run is None:
             return
@@ -129,7 +140,7 @@ class Controller(QObject):
             time.sleep(0.3)
         if self.game_run is not None and self.game_run is not run and self.game_run.get("game"):
             pass  # a new game already started; still show the review for the one that ended
-        ids = [i for i in run["items"] if self.library.get(i)]
+        ids = [i for i in run["items"] if not (self.library.get(i) or {"trashed_at": 1}).get("trashed_at")]
         if getattr(self, "_closing_run", None) is run:
             self._closing_run = None  # later desktop clips don't belong to this game anymore
         if ids:
