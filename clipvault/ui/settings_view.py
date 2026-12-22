@@ -54,7 +54,6 @@ class CardColumns(QWidget):
             c.setSpacing(16)
             h.addLayout(c, 1)
             self._cols.append(c)
-        self.setMaximumWidth(self.ONE_MAX)
         self._relayout = QTimer(self, singleShot=True, interval=0, timeout=self._place)
 
     def addWidget(self, w, stretch=0, *_):
@@ -68,7 +67,11 @@ class CardColumns(QWidget):
 
     def set_available(self, width: int):
         n = 2 if width >= self.TWO_MIN else 1
-        self.setMaximumWidth(self.TWO_MAX if n == 2 else self.ONE_MAX)
+        # The page is what's capped, not this widget: Qt works out how tall wrapped text gets from the page's width
+        # and doesn't know its cards are narrower, which cut off the last line on big windows.
+        page = self.parentWidget()
+        m = page.layout().contentsMargins()
+        page.setMaximumWidth((self.TWO_MAX if n == 2 else self.ONE_MAX) + m.left() + m.right())
         if n != self._ncols or (n == 2 and abs(width - self._avail) > 40):
             self._ncols, self._avail = n, width
             self._relayout.start()
@@ -642,7 +645,7 @@ class SettingsView(QWidget):
         c.add_row("Frame rate", "", self.q_fps)
         self.q_codec = Segmented([("h264", "H.264"), ("hevc", "HEVC / H.265"), ("av1", "AV1")], self.cfg.get("quality.codec"))
         self.q_codec.changed.connect(lambda k: self._qset("codec", k))
-        c.add_row("Codec", "H.264 plays on every PC. HEVC = same quality at ~half the size, but not everyone can play it (Copy for Discord fixes that). AV1 = smallest (RX 9000 / RTX 40+).",
+        c.add_row("Codec", "H.264 plays on every PC. HEVC and AV1 look a bit better, but not everyone can play them.",
                   self.q_codec)
         self.q_rc = Segmented([("vbr", "Variable bitrate"), ("cbr", "Constant bitrate"), ("cqp", "Constant quality")],
                               self.cfg.get("quality.rate_control"))

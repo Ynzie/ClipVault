@@ -36,8 +36,8 @@ def default_storage_dir() -> Path:
 QUALITY_PRESETS = {
     "low":      {"label": "Low",      "desc": "720p · 30 FPS", "height": 720,  "fps": 30, "bitrate": 6,  "codec": "h264"},
     "standard": {"label": "Standard", "desc": "1080p · 60 FPS",          "height": 1080, "fps": 60, "bitrate": 15, "codec": "h264"},
-    "high":     {"label": "High",     "desc": "Native · 60 FPS",              "height": 0,    "fps": 60, "bitrate": 40, "codec": "hevc"},
-    "ultra":    {"label": "Ultra",    "desc": "Native · 120 FPS", "height": 0,  "fps": 120, "bitrate": 80, "codec": "hevc"},
+    "high":     {"label": "High",     "desc": "Native · 60 FPS",              "height": 0,    "fps": 60, "bitrate": 40, "codec": "h264"},
+    "ultra":    {"label": "Ultra",    "desc": "Native · 120 FPS", "height": 0,  "fps": 120, "bitrate": 80, "codec": "h264"},
 }
 
 EXTRA_IGNORED_V2 = ["Microsoft.Media.Player.exe", "vlc.exe", "mpc-hc64.exe", "PotPlayerMini64.exe", "Video.UI.exe",
@@ -80,7 +80,7 @@ DEFAULTS: dict = {
         "height": 0,       # 0 = native
         "fps": 60,
         "bitrate": 40,     # Mbps
-        "codec": "hevc",   # h264 | hevc | av1
+        "codec": "h264",   # h264 (plays on every PC) | hevc | av1
         "encoder": "auto", # auto | amf | nvenc | qsv | cpu
         "rate_control": "vbr",  # cbr | vbr | cqp
         "cq": 20,

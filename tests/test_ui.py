@@ -104,3 +104,24 @@ def test_hdr_white_is_white_in_previews(tmp_path):
     subprocess.run(ff.thumbnail_command(str(src), out, 0.2, hdr), check=True)
     r, g, b = Image.open(out).convert("RGB").getpixel((100, 100))
     assert min(r, g, b) > 235  # (148 = the grey, washed-out look)
+
+
+def test_settings_text_is_never_cut_off_on_big_windows(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QLabel
+    from clipvault.ui import settings_view as sv
+    from clipvault.ui.widgets import Card
+    app = QApplication.instance() or QApplication([])
+    scroll, page = sv.page_scaffold("Title", "Sub", "film")
+    card = Card("Card")
+    card.add_row("Row", "word " * 60, None)
+    page.addWidget(card)
+    scroll.show()
+    for width in range(900, 1400, 50):
+        scroll.resize(width, 700)
+        for _ in range(5):
+            app.processEvents()
+        for lab in scroll.findChildren(QLabel):
+            if lab.wordWrap():
+                assert lab.height() >= lab.heightForWidth(lab.width()) - 1, width
+        assert card.width() <= sv.CardColumns.ONE_MAX or scroll.width() >= sv.CardColumns.TWO_MIN
+    scroll.close()

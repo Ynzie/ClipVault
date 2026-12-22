@@ -620,8 +620,8 @@ class Toast(QFrame):
         self.t.setStyleSheet("font-weight: 700;")
         self.s = QLabel()
         self.s.setObjectName("muted")
-        col.addWidget(self.t)
-        col.addWidget(self.s)
+        for w in (self.t, self.s):
+            col.addWidget(w)
         lay.addLayout(col, 1)
         self.btn = QPushButton()
         self.btn.clicked.connect(self._act)
@@ -651,6 +651,8 @@ class Toast(QFrame):
                               f"font-family: '{icon_font_family() or 'Segoe UI'}'; font-size: 16px;")
         for w in (self.t, self.s):
             w.ensurePolished()
+            # (a little extra: the last letter can lean out of its box, like the V of Ctrl+V)
+            w.setMinimumWidth(w.fontMetrics().horizontalAdvance(w.text()) + 4)
         self.layout().invalidate()  # (still up with the last text: measure again)
         self.layout().activate()
         self.resize(self.layout().sizeHint())

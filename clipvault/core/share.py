@@ -1,7 +1,7 @@
 """A copy of a clip that plays in Discord for everyone and fits its upload limit.
 
-Recordings are HEVC by default: half the size, but Discord only plays it for people whose PC can decode it (the
-rest see a file or a black box), and HDR looks washed out there. The copy is plain H.264 with SDR colors.
+Recordings can be HEVC (the default until 1.1.24): Discord only plays it for people whose PC can decode it (the rest
+see a file or a black box), and HDR looks washed out there. The copy is plain H.264 with SDR colors.
 """
 from __future__ import annotations
 

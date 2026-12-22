@@ -1126,7 +1126,8 @@ class EditorView(QWidget):
         if any(abs(x["speed"] - 1) > 1e-3 for x in parts) or fx["aspect"] or cap:
             precise = True
         kw = dict(precise=precise, audio_mix=mix, keep_separate=self.keep_sep.isChecked() and self.keep_sep.isEnabled(),
-                  cfg=self.ctl.cfg, hdr10=self.item.get("hdr") == "hdr10", **fx)
+                  cfg=self.ctl.cfg, hdr10=self.item.get("hdr") == "hdr10",
+                  width=int(self.item.get("width") or 0), **fx)
         self.progress.show()
         self.save_fast.setEnabled(False)
         self.save_precise.setEnabled(False)

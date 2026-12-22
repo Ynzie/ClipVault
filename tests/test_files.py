@@ -78,3 +78,31 @@ def test_clip_key_during_a_long_recording():
         cfg = {"recording.session_key": mode}
         Controller._on_hotkey(SimpleNamespace(recorder=rec, cfg=SimpleNamespace(get=lambda k, d=None: cfg.get(k, d))), "clip")
         assert did == want
+
+
+def test_new_installs_record_h264_and_existing_ones_keep_their_codec(tmp_path):
+    c = Config(tmp_path / "new.json")
+    assert c.get("quality.codec") == "h264"
+    for preset in ("low", "standard", "high", "ultra"):
+        c.apply_preset(preset)
+        assert c.get("quality.codec") == "h264"
+    old = tmp_path / "old.json"  # (ClipVault always writes every setting)
+    old.write_text(json.dumps({"cfg_version": 6, "quality": {"preset": "high", "codec": "hevc"}}))
+    assert Config(old).get("quality.codec") == "hevc"
+
+
+def test_pictures_too_wide_for_h264_on_a_graphics_card_use_hevc(tmp_path, monkeypatch):
+    monkeypatch.setattr(ff, "encoder_works", lambda name, ten_bit=False: "nvenc" in name or name.startswith("lib"))
+    assert ff.resolve_encoder("auto", "h264", width=2560) == ("nvenc", "h264_nvenc")
+    assert ff.resolve_encoder("auto", "h264", width=5120) == ("nvenc", "hevc_nvenc")
+    assert ff.resolve_encoder("cpu", "h264", width=5120) == ("cpu", "libx264")  # (no such limit there)
+    c = Config(tmp_path / "s.json")
+
+    def encoder(height):
+        c.data["quality"]["height"] = height
+        return ff.build_record_command(c, {"idx": 0, "w": 5120, "h": 1440}, [], tmp_path, 1000.0, None).encoder
+    assert encoder(0) == "hevc_nvenc"
+    assert encoder(1080) == "h264_nvenc"  # recorded smaller: it fits
+    wide = ff.export_command("a.mp4", "b.mp4", 0, 1, precise=True, cfg=c, width=5120)
+    tall = ff.export_command("a.mp4", "b.mp4", 0, 1, precise=True, cfg=c, width=5120, aspect="9:16")
+    assert "hevc_nvenc" in wide and "h264_nvenc" in tall

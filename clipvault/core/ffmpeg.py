@@ -100,13 +100,16 @@ def gpu_tonemap_ok() -> bool:
         return False
 
 
-def resolve_encoder(vendor: str, codec: str, ten_bit: bool = False) -> tuple[str, str]:
-    """Return (vendor, encoder_name), falling back down the chain if needed."""
+H264_MAX_WIDTH = 4096  # graphics cards don't encode H.264 wider than this (super-ultrawide screens are 5120)
+
+
+def resolve_encoder(vendor: str, codec: str, ten_bit: bool = False, width: int = 0) -> tuple[str, str]:
+    """Return (vendor, encoder_name), falling back down the chain if needed. width: of the picture (0 = unknown)."""
     order = [vendor] if vendor != "auto" else []
     order += [v for v in ("amf", "nvenc", "qsv", "cpu") if v not in order]
     for v in order:
         for c in (codec, "hevc", "h264"):
-            if ten_bit and c == "h264":
+            if c == "h264" and (ten_bit or (width > H264_MAX_WIDTH and v != "cpu")):
                 continue
             name = CODEC_ENCODERS[v][c]
             if encoder_works(name, ten_bit):
@@ -308,9 +311,9 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     codec = q.get("codec", "hevc")
     if ten_bit and codec == "h264":
         codec = "hevc"
-    vendor, enc = resolve_encoder(q.get("encoder", "auto"), codec, ten_bit)
-
     out_w, out_h = scaled_size(mon.get("w", 0), mon.get("h", 0), int(q.get("height", 0)))
+    vendor, enc = resolve_encoder(q.get("encoder", "auto"), codec, ten_bit, out_w or mon.get("w", 0))
+
     cfr = rec.get("framerate_mode") == "cfr"
     dda = (f"ddagrab=output_idx={mon.get('idx', 0)}:framerate={fps}"
            f":draw_mouse={1 if rec.get('show_cursor') else 0}:dup_frames={1 if cfr else 0}"
@@ -624,13 +627,14 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
                    audio_mix: list[tuple[int, float]] | None = None, keep_separate: bool = False, cfg=None,
                    hdr10: bool = False, audio_reencode: bool = False, speed: float = 1.0,
                    aspect: str | None = None, crop_x: float = 0.5, caption_file=None,
-                   caption_pos: str = "bottom") -> list[str]:
+                   caption_pos: str = "bottom", width: int = 0) -> list[str]:
     """Trim/export.
 
     audio_mix: None = keep the file's default audio as-is (track 0, lossless); otherwise a list of
     (track_index, gain) to mix into one track (e.g. game at 100% + mic at 60%, or mic left out).
     keep_separate: also keep every original audio track. Video is stream-copied unless precise.
     speed / aspect (9:16, 1:1, 4:5 crop) / caption_file: effects; any of them means re-encoding.
+    width: of the source picture.
     """
     sped = abs(speed - 1.0) > 1e-3
     vf = effects_filter(aspect, crop_x, speed, caption_file, caption_pos)
@@ -671,7 +675,7 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
         q = dict(cfg.get("quality"))
         q["rate_control"] = "cqp"
         codec = "hevc" if hdr10 and q.get("codec") == "h264" else q.get("codec", "hevc")
-        vendor, enc = resolve_encoder(q.get("encoder", "auto"), codec, hdr10)
+        vendor, enc = resolve_encoder(q.get("encoder", "auto"), codec, hdr10, 0 if aspect else width)
         args += video_encoder_args(vendor, enc, q, int(q.get("fps", 60)), hdr10)
         if hdr10:  # keep HDR10 clips HDR when re-encoding
             args += ["-pix_fmt", "p010le"] + hdrmod.HDR10_ENCODER_FLAGS
