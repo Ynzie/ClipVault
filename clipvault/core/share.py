@@ -6,6 +6,7 @@ see a file or a black box), and HDR looks washed out there. The copy is plain H.
 from __future__ import annotations
 
 import logging
+import subprocess
 import time
 from pathlib import Path
 
@@ -114,3 +115,78 @@ def make(item: dict, limit_mb: float, hdr: str = "", white: float = 203.0) -> Pa
         raise TooLong
     finally:
         tmp.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- normal-color copy of an HDR video
+
+class Cancelled(Exception):
+    pass
+
+
+class SdrCopy:
+    """A full-quality copy of an HDR video in normal colors. HDR files hold brightness on another scale; File
+    Explorer, After Effects and most editors read it as normal video and show it grey and washed out."""
+
+    def __init__(self):
+        self.cancelled = False
+        self._proc = None
+
+    def cancel(self):
+        self.cancelled = True
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass  # just finished
+
+    @staticmethod
+    def command(src: str, out: Path, info: dict, hdr: str, white: float, hwaccel: bool = True) -> list[str]:
+        real = _fps(_video(info))  # recordings skip frames that didn't change: editors want an even rate
+        fps = next((f for f in (24, 30, 60, 90, 120, 144, 165, 240) if real <= f * 1.02), 240)
+        aac = all(s.get("codec_name") == "aac" for s in info.get("streams", []) if s.get("codec_type") == "audio")
+        return [ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
+                *(["-hwaccel", "auto"] if hwaccel else []), "-i", src, "-map", "0:v:0", "-map", "0:a?",
+                "-vf", ff.picture_filter(f"fps={fps}", hdr, white, jpeg=False)
+                + ",scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", str(max(1, fps // 2)),
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                *(["-c:a", "copy"] if aac else ["-c:a", "aac", "-b:a", "256k"]),
+                "-movflags", "+faststart", "-f", "mp4", str(out)]
+
+    def make(self, src: str, out: Path, hdr: str, white: float = 203.0, progress=None):
+        """Write the copy to `out` (slow: not on the UI thread). progress: called with 0..1."""
+        if not (ff.has_filter("zscale") and ff.has_filter("tonemap")):
+            raise RuntimeError("This FFmpeg can't convert HDR")
+        info = ff.probe(src)
+        if not _video(info):
+            raise RuntimeError("Can't read this video")
+        duration = float(info.get("format", {}).get("duration") or 0)
+        part = out.with_name(out.name + ".part")  # never a half-written .mp4 lying around
+        try:
+            for hw in (True, False):  # (a graphics driver that can't decode this one: do it on the processor)
+                code, err = self._run(self.command(src, part, info, hdr, white, hw), duration, progress)
+                if self.cancelled:
+                    raise Cancelled
+                if code == 0 and part.exists() and part.stat().st_size:
+                    part.replace(out)
+                    return
+            raise RuntimeError(err or "Couldn't convert it")
+        finally:
+            part.unlink(missing_ok=True)
+
+    def _run(self, args: list[str], duration: float, progress) -> tuple[int, str]:
+        err = ""
+        if self.cancelled:
+            return 1, err
+        self._proc = p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          text=True, errors="replace", creationflags=ff.LOW_PRIORITY)
+        if self.cancelled:  # (pressed in between)
+            p.kill()
+        for line in p.stdout:
+            key, eq, val = line.strip().partition("=")
+            if key == "out_time_us" and val.isdigit():
+                if progress and duration:
+                    progress(min(1.0, int(val) / 1e6 / duration))
+            elif line.strip() and not (eq and " " not in key):
+                err = line.strip()
+        return p.wait(), err

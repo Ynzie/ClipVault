@@ -17,7 +17,7 @@ from ..core.config import APP_NAME
 from . import widgets as W
 from .theme import palette, stylesheet, _mix
 from .widgets import icon, kbd
-from .library_view import LibraryView, human_size, human_dur
+from .library_view import LibraryView, human_size, human_dur, nice_title, reveal
 from .editor_view import EditorView
 from .settings_view import SettingsView
 from .review_view import ReviewView
@@ -118,6 +118,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 680)
         self._quitting = False
         self._sharing = False
+        self._sdr_job = None
         self._tray_hint_shown = False
         self._build()
         W.style_title_bar(self, W.P["panel"])  # same color as the sidebar and top bar
@@ -518,6 +519,61 @@ class MainWindow(QMainWindow):
             self.toast("Ready for Discord", "Click your chat and press Ctrl+V", ms=8000)
         threading.Thread(target=work, daemon=True, name="Discord").start()
 
+    def normal_color_copy(self, items: list[dict]):
+        """HDR videos -> new library items in normal colors, for apps that don't understand HDR."""
+        if self._sharing:
+            self.toast("Still working on the last one", "Try again when it's ready", ms=4000)
+            return
+        self._sharing = True
+        lib, job = self.ctl.library, share.SdrCopy()
+        self._sdr_job = job
+        items = [dict(i) for i in items]
+
+        def show(n, part):
+            if self._sdr_job is job and not job.cancelled:
+                self.toast(f"Making a normal-color copy… {part * 100:.0f}%",
+                           f"{n + 1} of {len(items)}" if len(items) > 1 else "You can keep using ClipVault",
+                           action=("Cancel", job.cancel), ms=3_600_000)
+        show(0, 0)
+
+        def work():
+            made, err = [], ""
+            try:
+                for n, it in enumerate(items):
+                    title = f"{nice_title(it)} (normal color)"
+                    name = "".join(c for c in f"{Path(it['path']).stem} (normal color)" if c not in '<>:"/\\|?*')
+                    folder = lib.folder(it["kind"], it.get("game"))
+                    out, k = folder / f"{name}.mp4", 2
+                    while out.exists():
+                        out, k = folder / f"{name} {k}.mp4", k + 1
+                    last = [0.0]
+
+                    def progress(p, n=n, last=last):
+                        if time.time() - last[0] > 1:
+                            last[0] = time.time()
+                            W.ui_call(lambda: show(n, p))
+                    job.make(it["path"], out, lib._transfer(it) or "smpte2084", lib._white(), progress)
+                    made.append(lib.add(out, it["kind"], it.get("game"), title=title, session_id=it.get("session_id"),
+                                        bookmarks=[dict(b) for b in it.get("bookmarks") or []], hdr="tonemap", seen=True))
+            except share.Cancelled:
+                pass
+            except Exception as e:
+                log.exception("normal-color copy failed")
+                err = str(e)[:160]
+            W.ui_call(lambda: done(made, err))
+
+        def done(made, err):
+            self._sharing, self._sdr_job = False, None
+            if err:
+                self.toast("Couldn't make the copy", err, error=True, ms=8000)
+            elif made:
+                self.toast("Normal-color copy saved" if len(made) == 1 else f"{len(made)} normal-color copies saved",
+                           "Use this one in After Effects and other apps",
+                           action=("Show in folder", lambda: reveal(made[-1]["path"])), ms=12000)
+            else:
+                self.toast("Cancelled", "Nothing was saved", ms=3000)
+        threading.Thread(target=work, daemon=True, name="Normal color").start()
+
     def trash(self, ids: list[str]):
         """Move to trash. No "are you sure": it can be undone, right there or later from Trash."""
         ids = [i for i in ids if self.ctl.library.get(i)]
@@ -778,6 +834,8 @@ class MainWindow(QMainWindow):
         if self._quitting:
             return
         self._quitting = True
+        if self._sdr_job is not None:
+            self._sdr_job.cancel()
         if self._overlay is not None:
             self._overlay.close()
         relaunch = getattr(self, "_relaunch", False)

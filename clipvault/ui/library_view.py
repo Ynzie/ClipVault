@@ -874,6 +874,10 @@ class LibraryView(QWidget):
         else:
             m.addAction(icon("export"), f"Copy {len(items)} for Discord", lambda: self.window().copy_for_discord(items))
             m.addAction(icon("copy"), f"Copy {len(items)} original files", lambda: self._copy_files(items))
+        hdr = [i for i in items if i["kind"] != "screenshot" and (i.get("hdr") == "hdr10" or i.get("transfer"))]
+        if hdr:
+            m.addAction(icon("sun"), "Make a normal-color copy (for editing)" if len(items) == 1 else
+                        f"Make normal-color copies of {len(hdr)} HDR videos", lambda: self.window().normal_color_copy(hdr))
         fav = not all(i.get("favorite") for i in items)
         m.addAction(icon("star_on" if fav else "star"), "Add to favorites" if fav else "Remove from favorites",
                     lambda: [lib.update(i["id"], favorite=fav) for i in items])

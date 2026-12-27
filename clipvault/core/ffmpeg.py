@@ -504,7 +504,7 @@ def preview_tonemap_command(hdr_cfg: dict, display_hdr, raw: Path, size: tuple[i
 # ----------------------------------------------------------------------------- clip / export
 
 def concat_command(list_file: Path, out: Path, audio_titles: list[str] | None = None,
-                   hdr10: bool = False, faststart: bool = True) -> list[str]:
+                   hdr10: bool = False, faststart: bool = True, hevc: bool = False) -> list[str]:
     """Stream-copy buffer segments into one MP4. `out` may have a temporary extension (always muxed as MP4).
     faststart moves the index to the front (nicer for sharing) but re-writes the whole file - off for sessions."""
     args = [ffmpeg_path(), "-hide_banner", "-v", "error", "-y", "-fflags", "+discardcorrupt",
@@ -514,6 +514,8 @@ def concat_command(list_file: Path, out: Path, audio_titles: list[str] | None = 
         args += [f"-metadata:s:a:{i}", f"title={t}", f"-metadata:s:a:{i}", f"handler_name={t}"]
     if hdr10:
         args += hdrmod.HDR10_ENCODER_FLAGS
+    if hevc:  # the pieces are .ts, which has no such label, and ffmpeg's default (hev1) doesn't open on Apple devices
+        args += ["-tag:v", "hvc1"]
     if faststart:
         args += ["-movflags", "+faststart"]
     return args + ["-f", "mp4", str(out)]
@@ -627,14 +629,14 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
                    audio_mix: list[tuple[int, float]] | None = None, keep_separate: bool = False, cfg=None,
                    hdr10: bool = False, audio_reencode: bool = False, speed: float = 1.0,
                    aspect: str | None = None, crop_x: float = 0.5, caption_file=None,
-                   caption_pos: str = "bottom", width: int = 0) -> list[str]:
+                   caption_pos: str = "bottom", width: int = 0, hevc: bool = False) -> list[str]:
     """Trim/export.
 
     audio_mix: None = keep the file's default audio as-is (track 0, lossless); otherwise a list of
     (track_index, gain) to mix into one track (e.g. game at 100% + mic at 60%, or mic left out).
     keep_separate: also keep every original audio track. Video is stream-copied unless precise.
     speed / aspect (9:16, 1:1, 4:5 crop) / caption_file: effects; any of them means re-encoding.
-    width: of the source picture.
+    width: of the source picture. hevc: the source is HEVC.
     """
     sped = abs(speed - 1.0) > 1e-3
     vf = effects_filter(aspect, crop_x, speed, caption_file, caption_pos)
@@ -682,7 +684,7 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
     elif precise:
         args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
     else:
-        args += ["-c:v", "copy"]
+        args += ["-c:v", "copy"] + (["-tag:v", "hvc1"] if hevc else [])
     args += ["-c:a", "aac", "-b:a", "192k"] if (fc or precise or audio_reencode or sped) else ["-c:a", "copy"]
     args += ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out]
     return args

@@ -525,6 +525,14 @@ class EditorView(QWidget):
         shot.setIcon(icon("camera"))
         shot.clicked.connect(self.frame_screenshot)
         ex.add(shot)
+        self.sdr_btn = QPushButton(" Make a normal-color copy")
+        self.sdr_btn.setIcon(icon("sun"))
+        self.sdr_btn.setToolTip("This video is HDR: File Explorer, After Effects and most other apps show it washed out.\n"
+                                "The copy looks right everywhere. The original stays as it is.")
+        self.sdr_btn.clicked.connect(lambda: self.window().normal_color_copy([self.item]))
+        ex.lay.addSpacing(6)
+        ex.add(self.sdr_btn)
+        self.sdr_btn.hide()
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.hide()
@@ -800,6 +808,7 @@ class EditorView(QWidget):
             det.append(f"<b>Source</b>  linked{' from ' + src if src else ''} — not made by ClipVault")
         else:
             det.append(f"<b>HDR</b>  {'kept as HDR10' if item.get('hdr') == 'hdr10' else 'auto-fixed to SDR' if item.get('hdr') == 'tonemap' else 'SDR'}")
+        self.sdr_btn.setVisible(item.get("hdr") == "hdr10" or bool(ff.hdr_transfer({"streams": [dict(v or {}, codec_type="video")]})))
         det.append(f"<b>Player</b>  {'GPU (mpv)' if self.player.engine_name == 'mpv' else 'Qt (basic)'}")
         # long paths have no spaces: add invisible break points so the panel can wrap them instead of widening
         path = re.sub(r"([\\/_.-])", "\\1\u200b", item["path"])
@@ -1127,7 +1136,7 @@ class EditorView(QWidget):
             precise = True
         kw = dict(precise=precise, audio_mix=mix, keep_separate=self.keep_sep.isChecked() and self.keep_sep.isEnabled(),
                   cfg=self.ctl.cfg, hdr10=self.item.get("hdr") == "hdr10",
-                  width=int(self.item.get("width") or 0), **fx)
+                  width=int(self.item.get("width") or 0), hevc=self.item.get("codec") == "hevc", **fx)
         self.progress.show()
         self.save_fast.setEnabled(False)
         self.save_precise.setEnabled(False)

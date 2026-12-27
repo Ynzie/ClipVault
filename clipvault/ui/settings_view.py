@@ -755,7 +755,8 @@ class SettingsView(QWidget):
         c.add(mode)
         c.lay.addSpacing(6)
         m = QLabel("Auto-fix: clips look like your screen and play right everywhere (Discord, phones). "
-                   "Keep HDR10: true HDR files for HDR TVs/YouTube (look washed out on SDR screens). "
+                   "Keep HDR10: true HDR files for HDR TVs/YouTube. File Explorer, After Effects and most other apps show them washed out: "
+                   "right-click the clip and pick Make a normal-color copy for those. "
                    "Windows default: what most recorders do — fastest, but anything brighter than 80 nits blows out. "
                    "Auto-fix runs through the CPU and can cost FPS in games; Keep HDR10 on an AMD GPU and Windows default don't.")
         m.setObjectName("muted")

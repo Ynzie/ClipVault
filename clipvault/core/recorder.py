@@ -864,7 +864,8 @@ class Recorder:
         try:
             lst.write_text("\n".join(lines) + "\n", "utf-8")
             args = ff.concat_command(lst, part, plan.audio_titles if plan else None,
-                                     hdr10=bool(plan and plan.hdr_mode == "hdr10"))
+                                     hdr10=bool(plan and plan.hdr_mode == "hdr10"),
+                                     hevc=bool(plan and plan.encoder.startswith(("hevc", "libx265"))))
             ok, err = self._run_watched(args, part)
             if ok and part.exists() and part.stat().st_size > 0:
                 os.replace(part, out)

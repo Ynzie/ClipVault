@@ -26,6 +26,7 @@ A local-only, ad-free game recorder (Medal replacement). Everything stays on you
 | Mic | Discord-style input sensitivity gate with Calibrate (you vs. room), noise suppression (afftdn), push-to-talk, mic test, optional virtual-mic output (VB-Cable) for Discord/games |
 | Editor | libmpv GPU playback (falls back to Qt Multimedia), zoomable timeline with waveform (loaded per zoomed region for recordings over 10 min), bookmarks, trim, per-track mute/volume, fast or frame-exact export, frame screenshot |
 | Discord | Right-click → Copy for Discord: an H.264/SDR copy that plays for everyone, sized to the upload limit |
+| HDR clips elsewhere | Right-click → Make a normal-color copy: full-quality H.264/SDR with every audio track and an even frame rate, for After Effects and other apps that show HDR washed out |
 | Linked recordings | Other videos in the capture folder (old Medal / NVIDIA / OBS captures) plus any extra folders show up in the library, grouped by game and dated from their file names. They're never moved or auto-deleted; "Remove from ClipVault" hides one without touching the file |
 
 ## Default hotkeys
