@@ -60,6 +60,17 @@ def test_many_stalls_never_add_up():
     assert abs(len(x) / RATE - 20.0) < 0.06
 
 
+@pytest.mark.parametrize("ms", [20, 40])
+def test_bigger_blocks_leave_no_holes_either(ms):
+    """Blocks of the size the devices are asked for, up to 60 ms late."""
+    rng = np.random.default_rng(3)
+    k = ms // 10
+    t = np.maximum.accumulate((np.arange(0, 3000, k) + k) * .01 + rng.uniform(0, .06, 3000 // k))
+    x = play(A.Timeline(RATE, 0.0), [(t[i], block(0, 1000) * k) for i in range(len(t))], 30.05)
+    x = x[np.flatnonzero(x)[0]:]
+    assert (x == 1000).all() and abs(len(x) / RATE - 30.0) < 0.1
+
+
 def test_silent_pc_then_sound_lands_at_the_right_time():
     """WASAPI loopback delivers nothing while nothing plays: pad, and put the next sound where it belongs."""
     arr = [((n + 1) * .01, block(n, 1000)) for n in range(100)] + [(3 + (n + 1) * .01, block(n, 2000)) for n in range(100)]
@@ -110,6 +121,21 @@ def test_virtual_mic_survives_jitter():
         heard.append(jb.read(480)[:, 0])
     x = np.concatenate(heard)[RATE:]
     assert (np.abs(x) < 900).sum() == 0
+
+
+@pytest.mark.parametrize("ms", [20, 40])
+def test_virtual_mic_survives_jitter_with_bigger_blocks(ms):
+    rng = np.random.default_rng(1)
+    k = ms // 10
+    jb, heard, w = A.JitterBuffer(RATE, .03 + ms / 1000), [], 0
+    arrive = np.maximum.accumulate(np.arange(k, 3001, k) * .01 + rng.uniform(0, .03, 3000 // k))
+    for n in range(3000):
+        while w < len(arrive) and arrive[w] <= (n + 1) * .01:
+            jb.write(np.full((480 * k, 2), 1000, np.int16))
+            w += 1
+        heard.append(jb.read(480)[:, 0])
+        assert jb.queued <= RATE * .15
+    assert (np.abs(np.concatenate(heard)[RATE:]) < 900).sum() == 0
 
 
 @pytest.mark.parametrize("ppm", [-300, 300])
@@ -173,9 +199,10 @@ class FakeStream:
 class FakePA:
     """Records every open; devices in `refuse` don't open."""
     def __init__(self):
-        self.opened, self.refuse = [], set()
+        self.opened, self.refuse, self.blocks = [], set(), {}
 
     def open(self, **k):
+        self.blocks[k.get("input_device_index")] = k["frames_per_buffer"]
         i = k.get("input_device_index", k.get("output_device_index"))
         if i in self.refuse:
             raise OSError("Invalid device")
@@ -259,6 +286,50 @@ def test_pc_audio_comes_back_when_its_stream_dies(rig):
     assert e.system._stream.active
     feed(e.system)
     assert len(q) == 1
+
+
+def test_a_mic_that_keeps_dozing_off_does_not_cut_up_the_game_sound(rig):
+    """A VR headset's mic sleeps and wakes with the headset. Every nap used to restart the PC audio too."""
+    e, pa, clock, resets = rig
+    e.acquire()
+    for _ in range(20):
+        feed(e.mic)
+        run_for(e, clock, 20, lambda: feed(e.system))
+    assert len(resets) <= 1
+
+
+def test_devices_are_read_with_room_to_spare(rig):
+    """Windows keeps two blocks. 10 ms ones lost audio whenever a game held ClipVault up for more than 20 ms."""
+    e, pa, clock, _ = rig
+    e.acquire()
+    assert pa.blocks[SYS] == pa.blocks[MIC] == 1920
+    e.cfg.set("audio.passthrough_device", "CABLE Input (VB-Audio Virtual Cable)")
+    e.cfg.set("audio.passthrough_enabled", True)
+    assert pa.blocks[MIC] == 960  # heard live: less delay
+    e.cfg.set("audio.passthrough_enabled", False)
+
+
+def test_lost_mic_audio_is_noticed(rig):
+    e, pa, clock, _ = rig
+    e.acquire()
+    for step in (.04, .04, .04, .3, .04):
+        clock[0] += step
+        feed(e.mic)
+    assert e.mic.held_up == 1
+
+
+def test_block_size_does_not_change_the_sound(monkeypatch):
+    rng = np.random.default_rng(0)
+    pcm = (rng.standard_normal((48000, 2)) * 2000).astype(np.int16)
+    out = []
+    for n in (480, 1920):
+        s = A.Source("mic", A.Device(1, "m", 2, RATE, "mic"), gate=A.GateSettings())
+        s.denoise = A.Denoiser(RATE)
+        q = s.subscribe()
+        for i in range(0, len(pcm), n):
+            s._ingest(pcm[i:i + n])
+        out.append(b"".join(q))
+    assert out[0] == out[1]
 
 
 def test_quiet_pc_is_not_mistaken_for_a_dead_stream(rig):

@@ -1253,6 +1253,10 @@ class Recorder:
         lines = [f"State: {self.state}", f"Game: {self.game}", f"Monitor: {self.monitor}",
                  f"Display HDR: {self.display_hdr}", f"Buffered: {self.buffered_seconds():.1f}s in {len(self.segments)} segments",
                  f"Pins: {list(self.pins)}", f"Last error: {self.last_error}"]
+        for src in (self.audio.system, self.audio.mic):
+            if src is not None:
+                lines.append(f"{'PC audio' if src.kind == 'system' else 'Mic'}: {src.device.name if src.device else 'none'}, "
+                             f"{src.dev_rate} Hz" + (f", held up {src.held_up} times" if src.kind == "mic" else ""))
         if self.run and self.run.plan:
             lines += ["", "Pipeline: " + self.run.plan.description, "", "Command:",
                       " ".join(f'"{a}"' if " " in a else a for a in self.run.plan.args), "", "ffmpeg log:"]

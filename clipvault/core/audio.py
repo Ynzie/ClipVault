@@ -444,7 +444,12 @@ class Denoiser:
 class Source:
     """One capture device. Processes audio and fans it out to subscribers."""
 
-    BLOCK = 480  # 10 ms @ 48k
+    # How much audio to ask for at a time (s). Windows only keeps twice this for us; when we're held up for longer
+    # (VR: a game on every core, and headset software that goes first), the rest is lost for good, however carefully
+    # the timeline treats what does arrive. With 10 ms that happened now and then on an overloaded test PC, with 40 ms
+    # it didn't. The virtual mic is heard live, so there it's a compromise with the delay.
+    BLOCK_S = 0.04
+    BLOCK_LIVE_S = 0.02
 
     def __init__(self, kind: str, device: Device | None, volume: float = 1.0,
                  gate: GateSettings | None = None, mono: bool = False, rate: int = 0):
@@ -465,6 +470,7 @@ class Source:
         self.raw_level_db = -90.0     # pre-gate level (what the mic actually hears)
         self._subs: list[tuple[collections.deque, bool]] = []  # (queue, wants arrival times)
         self._sub_lock = threading.Lock()
+        self.block_s = self.BLOCK_S
         self._stream = None
         self._fake_thread = None
         self._running = False
@@ -472,6 +478,7 @@ class Source:
         self.last_data = 0.0          # monotonic time of the last block from the device (the engine's watchdog)
         self.blocks = 0               # blocks delivered since the stream was (re)opened
         self.overflows = 0            # times Windows threw audio away because we didn't collect it in time
+        self.held_up = 0              # times the mic's blocks came so late that Windows must have dropped some
         self._overflow_logged = 0.0
         self._fail_logged = 0.0
 
@@ -515,7 +522,7 @@ class Source:
         if pa is not None and self.device is not None:
             try:
                 self._stream = pa.open(format=pyaudio.paInt16, channels=self.in_channels, rate=self.dev_rate,
-                                       frames_per_buffer=self.BLOCK, input=True,
+                                       frames_per_buffer=int(self.dev_rate * self.block_s), input=True,
                                        input_device_index=self.device.index,
                                        stream_callback=self._pa_callback)
                 self.last_data = time.monotonic()  # (a fresh stream gets the watchdog's full grace period)
@@ -550,8 +557,15 @@ class Source:
         return self._running and self._open_stream()
 
     def _pa_callback(self, in_data, frame_count, time_info, status):
-        self.last_data = time.monotonic()
+        now, gap = time.monotonic(), time.monotonic() - self.last_data
+        self.last_data = now
         self.blocks += 1
+        # WASAPI doesn't report lost audio. A mic never pauses by itself, so there it shows (PC audio does: silence)
+        if self.kind == "mic" and self.blocks > 1 and gap > self.block_s * 2 + 0.02:
+            self.held_up += 1
+            if now - self._overflow_logged > 60:
+                self._overflow_logged = now
+                log.warning("mic: no audio for %.0f ms, the PC was too busy (%d times so far)", gap * 1000, self.held_up)
         if status and status & getattr(pyaudio, "paInputOverflow", 2):
             self.overflows += 1
             if self.last_data - self._overflow_logged > 60:
@@ -591,7 +605,7 @@ class Source:
         t0, n = time.time(), 0
         freq = 440 if self.kind == "system" else 220
         while self._running:
-            frames = self.BLOCK
+            frames = int(self.rate * self.block_s)
             t = (np.arange(frames) + n) / self.rate
             amp = 0.2 if (int(t[0]) % 2 == 0) else 0.002  # alternate loud/quiet seconds
             s = (np.sin(2 * np.pi * freq * t) * amp * 32767).astype(np.int16)
@@ -603,6 +617,14 @@ class Source:
 
     def _ingest(self, pcm: np.ndarray):
         arrived = time.time()
+        step = max(1, self.dev_rate // 100)  # the gate and the meters work in steps of 10 ms
+        parts = [self._process(pcm[i:i + step]) for i in range(0, len(pcm), step)]
+        data = b"".join(parts)  # (in one go: the arrival time is that of its end)
+        with self._sub_lock:
+            for q, stamped in self._subs:
+                q.append((arrived, data) if stamped else data)
+
+    def _process(self, pcm: np.ndarray) -> bytes:
         if self.dev_rate != self.rate and pcm.shape[0]:
             if self._resampler is None or self._resampler.rates != (self.dev_rate, self.rate, pcm.shape[1]):
                 self._resampler = Resampler(self.dev_rate, self.rate, pcm.shape[1])
@@ -627,10 +649,7 @@ class Source:
             x = x * 0.0
         np.clip(x, -1.0, 1.0, out=x)
         self.level_db = db(float(np.max(np.abs(x))) if x.size else 0)
-        data = (x * 32767).astype(np.int16).tobytes()
-        with self._sub_lock:
-            for q, stamped in self._subs:
-                q.append((arrived, data) if stamped else data)
+        return (x * 32767).astype(np.int16).tobytes()
 
 
 def _key_down(vk: int) -> bool:
@@ -872,6 +891,7 @@ class AudioEngine:
         self._repairs: dict[str, dict] = {}   # broken streams being brought back: kind -> {tries, next, devices}
         self._devices = None                  # every device plugged in (ids), to know when a missing one may be back
         self._pt_down = False                 # the virtual mic broke and you've been told
+        self._last_full = -1e9                # when all streams were last closed to fix one of them
         self._defaults = None  # (read on the watcher thread: it sets up COM for itself, not for the UI thread)
         threading.Thread(target=self._watch_defaults, daemon=True, name="AudioDeviceWatch").start()
 
@@ -940,7 +960,10 @@ class AudioEngine:
         r["tries"] += 1
         # Reopening just this stream is free. Re-reading the device list means closing every stream, which is a
         # gap in the PC audio too: only as the second try, and after that only once a device was plugged in or out.
-        full = replugged or r["tries"] == 2
+        # (and not again and again: a headset mic that keeps dozing off would cut up the game's sound)
+        full = replugged or (r["tries"] == 2 and now - self._last_full > 600)
+        if full:
+            self._last_full = now
         r["devices"] = self._devices
         r["next"] = now + min(300.0, 5.0 * 2 ** min(r["tries"] - 1, 6))
         if src is not None:
@@ -1067,6 +1090,8 @@ class AudioEngine:
                               gate=self.gate_settings, mono=a.get("mono_mic", False), rate=rates[1])
             self.mic.ptt_vk = _vk_for(a.get("ptt_key", "")) if a.get("push_to_talk") else 0
             self._sync_denoise()
+            if a.get("passthrough_enabled") and a.get("passthrough_device"):
+                self.mic.block_s = Source.BLOCK_LIVE_S
             self.mic.start()
         for s, old in ((self.system, carry[0]), (self.mic, carry[1])):
             if s and old:
@@ -1150,6 +1175,9 @@ class AudioEngine:
                 self.passthrough_status = "Microphone couldn't be opened"
                 self._notify("Virtual mic", self.passthrough_status, True)
                 return
+            if self.mic.block_s > Source.BLOCK_LIVE_S:
+                self.mic.block_s = Source.BLOCK_LIVE_S
+                self.mic.rebind(self.mic.device)
             self.passthrough_status = "Starting…"
             self._passthrough = Passthrough(self.mic, want, self._pt_state)
             self._passthrough.start()
@@ -1268,7 +1296,7 @@ class Passthrough(threading.Thread):
                  if fam and d.name != dev.name and _cable_family(d.name) == fam and is_virtual_output(d.name)]
         stream, err = None, None
         for cand in [dev] + twins:
-            self._jitter = JitterBuffer(cand.rate)
+            self._jitter = JitterBuffer(cand.rate, 0.03 + self.src.block_s)
             try:
                 stream = pa.open(format=pyaudio.paInt16, channels=2, rate=cand.rate, output=True,
                                  output_device_index=cand.index, frames_per_buffer=480, stream_callback=self._callback)
