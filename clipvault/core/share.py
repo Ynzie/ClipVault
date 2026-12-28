@@ -37,7 +37,7 @@ def plays_everywhere(info: dict, size: int, limit: int) -> bool:
     """Already fine as it is? (then there's nothing to convert)"""
     v = _video(info)
     return (v.get("codec_name") == "h264" and v.get("pix_fmt") in ("yuv420p", "yuvj420p")
-            and not ff.hdr_transfer(info) and 0 < size <= limit)
+            and not ff.hdr_transfer(info) and not ff.empty_lead(info) and 0 < size <= limit)
 
 
 def plan(duration: float, height: int, fps: float, limit: int) -> tuple[int, int, int, int]:
@@ -55,9 +55,10 @@ def plan(duration: float, height: int, fps: float, limit: int) -> tuple[int, int
 
 
 def command(src: str, out: Path, video: int, audio: int, height: int, fps: int, hdr: str = "", white: float = 203.0,
-            hwaccel: bool = True) -> list[str]:
+            hwaccel: bool = True, skip: float = 0.0) -> list[str]:
     pix = ff.picture_filter(f"fps={fps},scale=-2:{height // 2 * 2}:flags=bicubic", hdr, white, jpeg=False)
-    return [ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", *(["-hwaccel", "auto"] if hwaccel else []), "-i", src,
+    return [ff.ffmpeg_path(), "-hide_banner", "-v", "error", "-y", *(["-hwaccel", "auto"] if hwaccel else []),
+            *(["-ss", f"{skip:.3f}"] if skip else []), "-i", src,
             "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1",  # (track 1 is the mix; Discord plays only one)
             "-vf", pix + ",scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
             # on the processor: every PC has it, and it looks clearly better than a GPU encoder at sizes this small
@@ -92,7 +93,8 @@ def make(item: dict, limit_mb: float, hdr: str = "", white: float = 203.0) -> Pa
         raise RuntimeError("Can't read this video")
     if not hdr and plays_everywhere(info, src.stat().st_size, limit):
         return src
-    duration = float(info.get("format", {}).get("duration") or 0)
+    skip = ff.empty_lead(info)
+    duration = float(info.get("format", {}).get("duration") or 0) - skip
     video, audio, height, fps = plan(duration, int(v.get("height") or 0), _fps(v), limit)
     d = folder()
     _tidy(d)
@@ -100,7 +102,7 @@ def make(item: dict, limit_mb: float, hdr: str = "", white: float = 203.0) -> Pa
     try:
         hw = True
         for _ in range(4):
-            r = ff.run(command(str(src), tmp, video, audio, height, fps, hdr, white, hw), timeout=3600, low_priority=True)
+            r = ff.run(command(str(src), tmp, video, audio, height, fps, hdr, white, hw, skip), timeout=3600, low_priority=True)
             size = tmp.stat().st_size if tmp.exists() else 0
             if r.returncode != 0 or not size:
                 if not hw:

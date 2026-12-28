@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,6 +13,8 @@ from pathlib import Path
 
 from . import hdr as hdrmod
 from .config import resource_path
+
+log = logging.getLogger("clipvault")
 
 IS_WIN = sys.platform == "win32"
 NO_WINDOW = 0x08000000 if IS_WIN else 0
@@ -208,6 +211,28 @@ def duration_of(path: str) -> float:
         return float(info.get("format", {}).get("duration", 0))
     except Exception:
         return 0.0
+
+
+def empty_lead(info: dict) -> float:
+    """Seconds of nothing before the picture starts. Clips cut (up to 1.1.26) from a part of a recording without sound
+    can begin with minutes of it: they look broken in Discord and other apps."""
+    try:
+        t = float(next(s for s in info.get("streams", []) if s.get("codec_type") == "video").get("start_time") or 0)
+    except (StopIteration, ValueError):
+        return 0.0
+    return t if t > 1.5 else 0.0
+
+
+def sound_seconds(info: dict) -> float:
+    """How long the longest sound track is (0: no sound)."""
+    out = 0.0
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "audio":
+            try:
+                out = max(out, float(s.get("duration") or 0))
+            except ValueError:
+                pass
+    return out
 
 
 # ----------------------------------------------------------------------------- recording command
@@ -629,7 +654,8 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
                    audio_mix: list[tuple[int, float]] | None = None, keep_separate: bool = False, cfg=None,
                    hdr10: bool = False, audio_reencode: bool = False, speed: float = 1.0,
                    aspect: str | None = None, crop_x: float = 0.5, caption_file=None,
-                   caption_pos: str = "bottom", width: int = 0, hevc: bool = False) -> list[str]:
+                   caption_pos: str = "bottom", width: int = 0, hevc: bool = False,
+                   strict_audio: bool = False) -> list[str]:
     """Trim/export.
 
     audio_mix: None = keep the file's default audio as-is (track 0, lossless); otherwise a list of
@@ -637,6 +663,7 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
     keep_separate: also keep every original audio track. Video is stream-copied unless precise.
     speed / aspect (9:16, 1:1, 4:5 crop) / caption_file: effects; any of them means re-encoding.
     width: of the source picture. hevc: the source is HEVC.
+    strict_audio: only sound from `start` on (see export_clip).
     """
     sped = abs(speed - 1.0) > 1e-3
     vf = effects_filter(aspect, crop_x, speed, caption_file, caption_pos)
@@ -686,8 +713,20 @@ def export_command(src: str, out: str, start: float, end: float, *, precise: boo
     else:
         args += ["-c:v", "copy"] + (["-tag:v", "hvc1"] if hevc else [])
     args += ["-c:a", "aac", "-b:a", "192k"] if (fc or precise or audio_reencode or sped) else ["-c:a", "copy"]
+    if strict_audio:
+        args += ["-copypriorss:a", "0"]
     args += ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out]
     return args
+
+
+def export_clip(src: str, out: str, start: float, end: float, **kw) -> subprocess.CompletedProcess:
+    """Run export_command. Where the recording's sound ends before `start`, a copy begins with the last bit of sound
+    there was, however long ago, and the picture only starts that much later: leave that bit out then."""
+    r = run(export_command(src, out, start, end, **kw), timeout=7200)
+    if r.returncode == 0 and not kw.get("precise") and empty_lead(probe(out)):
+        log.warning("no sound in %s from %.0f s on", Path(src).name, start)
+        r = run(export_command(src, out, start, end, **dict(kw, strict_audio=True)), timeout=7200)
+    return r
 
 
 def concat_parts_command(list_file: Path, out: str) -> list[str]:

@@ -772,9 +772,15 @@ class PipeFeeder(threading.Thread):
         self._halt = threading.Event()
         self._q = source.subscribe(maxlen=4000, stamped=True)
         self.timeline = Timeline(source.rate, time.time() if start is None else start)
-        self._handle = None
+        self._pipe = None             # (not `_handle`: Python 3.13+ keeps the thread itself in there)
         self.connected = threading.Event()
+        self.failed = 0
+        self.ending = False           # ffmpeg was told to finish: it closing the pipe is expected
         self._create()
+
+    def seconds(self) -> float:
+        """How much sound the recording got so far."""
+        return self.timeline.sent / self.source.rate
 
     def _create(self):
         if IS_WIN:
@@ -783,7 +789,7 @@ class PipeFeeder(threading.Thread):
             k32.CreateNamedPipeW.restype = ctypes.c_void_p
             PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE, PIPE_WAIT = 0x2, 0x0, 0x0
             self._k32 = k32
-            self._handle = k32.CreateNamedPipeW(self.path, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT,
+            self._pipe = k32.CreateNamedPipeW(self.path, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT,
                                                 1, 1 << 20, 1 << 20, 0, None)
         else:
             try:
@@ -797,7 +803,7 @@ class PipeFeeder(threading.Thread):
         boost_thread()
         try:
             if IS_WIN:
-                self._k32.ConnectNamedPipe(ctypes_void(self._handle), None)
+                self._k32.ConnectNamedPipe(ctypes_void(self._pipe), None)
                 write = self._win_write
             else:
                 fd = os.open(self.path, os.O_WRONLY)
@@ -810,13 +816,22 @@ class PipeFeeder(threading.Thread):
             while not self._halt.is_set():
                 time.sleep(0.01)
                 now = time.time()  # (before emptying the queue: nothing in it is newer)
-                while self._q:
-                    self.timeline.push(*self._q.popleft())
-                buf = self.timeline.pull(now)
+                try:
+                    while self._q:
+                        self.timeline.push(*self._q.popleft())
+                    buf = self.timeline.pull(now)
+                except Exception:  # one bad block must not end the sound of the whole recording
+                    self.timeline.pending.clear()
+                    if not self.failed:
+                        log.exception("%s: couldn't place a block of sound", self.source.kind)
+                    self.failed += 1
+                    continue
                 if buf:
                     write(buf)
-        except (BrokenPipeError, OSError):
-            pass
+        except (BrokenPipeError, OSError) as e:
+            if not self._halt.is_set() and not self.ending:
+                log.warning("%s: ffmpeg stopped taking sound after %.0f s (%s)", self.source.kind, self.seconds(),
+                            e or type(e).__name__)
         finally:
             self.source.unsubscribe(self._q)
             self._close()
@@ -824,18 +839,18 @@ class PipeFeeder(threading.Thread):
     def _win_write(self, b: bytes):
         import ctypes
         written = ctypes.c_ulong(0)
-        ok = self._k32.WriteFile(ctypes_void(self._handle), b, len(b), ctypes.byref(written), None)
+        ok = self._k32.WriteFile(ctypes_void(self._pipe), b, len(b), ctypes.byref(written), None)
         if not ok:
             raise BrokenPipeError
 
     def _close(self):
-        if IS_WIN and self._handle:
+        if IS_WIN and self._pipe:
             try:
-                self._k32.DisconnectNamedPipe(ctypes_void(self._handle))
-                self._k32.CloseHandle(ctypes_void(self._handle))
+                self._k32.DisconnectNamedPipe(ctypes_void(self._pipe))
+                self._k32.CloseHandle(ctypes_void(self._pipe))
             except Exception:
                 pass
-            self._handle = None
+            self._pipe = None
         elif not IS_WIN:
             try:
                 os.unlink(self.path)

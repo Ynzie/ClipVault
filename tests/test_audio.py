@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -369,3 +370,24 @@ def test_virtual_mic_reconnects_instead_of_switching_itself_off(rig):
     assert wait(lambda: any(s.dev == CABLE and s.active for s in pa.opened))
     e.cfg.set("audio.passthrough_enabled", False)
     assert e._passthrough is None
+
+
+def test_one_bad_block_does_not_end_the_sound(monkeypatch, tmp_path):
+    src = A.Source("mic", None)
+    f = A.PipeFeeder(src, f"cvtest_{os.getpid()}")
+    got = []
+
+    def reader():
+        with open(f.path, "rb") as p:
+            while b := p.read1(65536):
+                got.append(len(b))
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    f.start()
+    f._q.append((time.time(), b"odd"))  # (not whole samples: can't be placed)
+    assert wait(lambda: f.failed == 1)
+    n = len(got)
+    assert wait(lambda: len(got) > n + 2) and f.is_alive() and f.seconds() > 0
+    f.stop()
+    f.join(3)
+    t.join(3)

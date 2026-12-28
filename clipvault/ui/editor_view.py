@@ -1140,16 +1140,16 @@ class EditorView(QWidget):
         self.progress.show()
         self.save_fast.setEnabled(False)
         self.save_precise.setEnabled(False)
-        item = self.item
+        item, tracks = self.item, list(self.track_titles)
         bms = [dict(bm, t=bm["t"] - a) for bm in self.timeline.bookmarks if a <= bm["t"] <= b] if len(parts) == 1 \
             and not self.timeline.parts else []
 
         def one(pa, pb, dst, speed, **extra):
             k = dict(kw, speed=speed, **extra)
-            r = ff.run(ff.export_command(src, str(dst), pa, pb, **k), timeout=7200)
+            r = ff.export_clip(src, str(dst), pa, pb, **k)
             if r.returncode != 0 and not k["precise"]:
                 # some linked files (e.g. odd audio codecs) can't be stream-copied into .mp4: re-encode audio
-                r = ff.run(ff.export_command(src, str(dst), pa, pb, **dict(k, audio_reencode=True)), timeout=7200)
+                r = ff.export_clip(src, str(dst), pa, pb, **dict(k, audio_reencode=True))
             return r
 
         def work():
@@ -1177,22 +1177,24 @@ class EditorView(QWidget):
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
             ok = r.returncode == 0 and out.exists()
-            new = None
+            new, silent = None, False
             if ok:
+                wanted = tracks if mix is None else [g for _, g in mix if g > 0.001]
+                silent = bool(wanted) and ff.sound_seconds(ff.probe(str(out))) < 0.1
                 sid = item.get("session_id") or (item["id"] if item["kind"] == "session" else None)
                 new = self.ctl.library.add(out, "clip", game, title=name, session_id=sid, bookmarks=bms,
                                            hdr=item.get("hdr"), seen=True)
                 if item["kind"] == "session" and not item.get("session_id"):
                     self.ctl.library.update(item["id"], session_id=item["id"])
-            W.ui_call(lambda: self._export_done(ok, out, r.stderr[-400:] if not ok else "", new))
+            W.ui_call(lambda: self._export_done(ok, out, r.stderr[-400:] if not ok else "", new, silent))
         threading.Thread(target=work, daemon=True).start()
 
-    def _export_done(self, ok, out, err, new):
+    def _export_done(self, ok, out, err, new, silent=False):
         self.progress.hide()
         self.save_fast.setEnabled(True)
         self._style_changed()
         if ok:
-            self.window().toast("Clip saved", out.name,
+            self.window().toast("Clip saved", "This part of the recording has no sound" if silent else out.name,
                                 action=("Copy for Discord", lambda: self.window().copy_for_discord([new])) if new else None)
             if self.item and new:
                 self.item["session_id"] = self.item.get("session_id") or new.get("session_id")

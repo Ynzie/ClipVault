@@ -99,3 +99,54 @@ def test_saved_hevc_clips_have_the_label_other_apps_expect(tmp_path):
         assert share._video(ff.probe(str(f)))["codec_tag_string"] == "hvc1"
         r = ff.run([ff.ffmpeg_path(), "-v", "error", "-i", str(f), "-f", "null", "-"])
         assert r.returncode == 0 and not r.stderr
+
+
+# ------------------------------------------------- recordings whose sound stops before the picture does
+
+def _half_silent(path, seconds=20, sound=5):
+    """What a recording looks like when its sound ended early: three tracks, all shorter than the picture."""
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s=320x180:r=30:d={seconds}",
+                    "-f", "lavfi", "-i", f"sine=f=440:d={sound}:r=48000", "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-c:a", "aac", str(path)], check=True)
+    return str(path)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("kw", [{}, {"keep_separate": True}, {"audio_mix": [(2, 1.0)]}, {"audio_reencode": True}])
+def test_a_cut_from_a_part_without_sound_starts_with_its_picture(tmp_path, kw):
+    src, out = _half_silent(tmp_path / "a.mp4"), str(tmp_path / "o.mp4")
+    r = ff.export_clip(src, out, 14, 18, precise=False, **kw)
+    info = ff.probe(out)
+    assert r.returncode == 0 and ff.empty_lead(info) == 0 and ff.sound_seconds(info) < 0.1
+    assert 3.9 < float(info["format"]["duration"]) < 5.1
+
+
+@needs_ffmpeg
+def test_a_cut_with_sound_keeps_all_of_it(tmp_path):
+    src, out = _half_silent(tmp_path / "a.mp4", sound=20), str(tmp_path / "o.mp4")
+    ff.export_clip(src, out, 14.5, 18, precise=False)
+    info = ff.probe(out)
+    assert ff.empty_lead(info) == 0 and ff.sound_seconds(info) > 3.9  # (from the picture before 14.5 on)
+
+
+@needs_ffmpeg
+def test_discord_copy_repairs_a_clip_that_starts_with_nothing(tmp_path):
+    src, bad = _half_silent(tmp_path / "a.mp4"), tmp_path / "bad.mp4"
+    subprocess.run(ff.export_command(src, str(bad), 14, 18, precise=False), check=True)  # (what 1.1.26 saved)
+    assert ff.empty_lead(ff.probe(str(bad))) > 5
+    out = share.make({"id": "x", "path": str(bad)}, 10)
+    info = ff.probe(str(out))
+    assert out != bad and ff.empty_lead(info) == 0 and 3.9 < float(info["format"]["duration"]) < 5.1
+
+
+@needs_ffmpeg
+def test_clip_key_saves_a_part_without_sound(tmp_path):
+    import types
+    from clipvault.core import recorder as R
+    src, ts, out = _half_silent(tmp_path / "a.mp4"), tmp_path / "c.ts", tmp_path / "o.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "14", "-t", "4", "-i", src, "-map", "0", "-c", "copy", "-f", "mpegts",
+                    str(ts)], check=True)
+    rec = R.Recorder.__new__(R.Recorder)
+    plan = types.SimpleNamespace(audio_titles=["Mixed", "Game", "Mic"], hdr_mode="", encoder="libx264")
+    assert rec._concat([f"file '{ts.as_posix()}'"], out, plan)
+    assert 3.9 < float(ff.probe(str(out))["format"]["duration"]) < 5.1

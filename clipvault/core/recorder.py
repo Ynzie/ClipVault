@@ -437,6 +437,8 @@ class Recorder:
         run, self.run = self.run, None
         if not run:
             return
+        for f in run.feeders:
+            f.ending = True
         try:
             if run.proc and run.proc.poll() is None:
                 try:
@@ -867,6 +869,13 @@ class Recorder:
                                      hdr10=bool(plan and plan.hdr_mode == "hdr10"),
                                      hevc=bool(plan and plan.encoder.startswith(("hevc", "libx265"))))
             ok, err = self._run_watched(args, part)
+            # no sound at all in this part (or only a leftover from long before it, see export_clip): better a silent
+            # clip than none
+            if ff.empty_lead(ff.probe(str(part))) if ok else "sample rate not set" in err:
+                log.warning("no sound in the recording for %s", out.name)
+                args[args.index("-map") + 1] = "0:v"
+                args = _without_audio_titles(args)
+                ok, err = self._run_watched(args, part)
             if ok and part.exists() and part.stat().st_size > 0:
                 os.replace(part, out)
                 return True
@@ -993,6 +1002,10 @@ class Recorder:
                 continue
             if p.get("run") is not None:
                 p["run"].session_file = final
+            seen = ff.probe(str(final), low_priority=True, timeout=60)
+            sound, length = ff.sound_seconds(seen), float(seen.get("format", {}).get("duration") or 0)
+            if any(s.get("codec_type") == "audio" for s in seen.get("streams", [])) and sound < length - 5:
+                log.warning("%s: sound for only %.0f of %.0f s", final.name, sound, length)
             marks = []
             if i == 0:
                 lead = info["start"] - p["abs0"] if p.get("abs0") else 0.0   # the file starts when capture did
@@ -1257,11 +1270,26 @@ class Recorder:
             if src is not None:
                 lines.append(f"{'PC audio' if src.kind == 'system' else 'Mic'}: {src.device.name if src.device else 'none'}, "
                              f"{src.dev_rate} Hz" + (f", held up {src.held_up} times" if src.kind == "mic" else ""))
+        if self.run:
+            for f in self.run.feeders:
+                lines.append(f"Sound recorded ({'PC audio' if f.source.kind == 'system' else 'mic'}): {f.seconds():.0f}s of "
+                             f"{time.time() - self.run.started:.0f}s" + ("" if f.is_alive() else ", STOPPED")
+                             + (f", {f.failed} errors" if f.failed else ""))
         if self.run and self.run.plan:
             lines += ["", "Pipeline: " + self.run.plan.description, "", "Command:",
                       " ".join(f'"{a}"' if " " in a else a for a in self.run.plan.args), "", "ffmpeg log:"]
             lines += list(self.run.log)[-40:]
         return "\n".join(lines)
+
+
+def _without_audio_titles(args: list[str]) -> list[str]:
+    out, skip = [], False
+    for a in args:
+        if skip or a.startswith("-metadata:s:a:"):
+            skip = not skip
+            continue
+        out.append(a)
+    return out
 
 
 def _fmt(s: float) -> str:
