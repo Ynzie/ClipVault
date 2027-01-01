@@ -685,6 +685,7 @@ class Timeline:
     GRACE = 0.2      # s without a block before a device that was delivering counts as silent
     LAG = 0.05       # s behind the clock while filling in silence
     DRIFT = 0.02     # s of offset at which stretching starts
+    PAD = 20         # s of silence at most in one go (after the PC slept there can be hours to fill in)
 
     def __init__(self, rate: int, start: float):
         self.rate, self.start = rate, start      # start: clock time of the first sample
@@ -710,7 +711,7 @@ class Timeline:
                 self.idle = True
                 short = int((now - self.start - self.LAG) * self.rate) - self.sent
                 if short > 0:
-                    return self._pad(short).tobytes()
+                    return self._pad(min(short, self.PAD * self.rate)).tobytes()
             return b""
         end, late = self.sent, None
         for stamp, x in self.pending:
@@ -722,6 +723,8 @@ class Timeline:
         if late > gap or (self.idle and late > 0):
             if not self.idle and now - self.pending[0][0] < self.WAIT:
                 return b""
+            if late > self.PAD * self.rate:
+                return self._pad(self.PAD * self.rate).tobytes()
             out.append(self._pad(late))
             late = 0
             self._late.clear()
@@ -782,10 +785,14 @@ class PipeFeeder(threading.Thread):
         """How much sound the recording got so far."""
         return self.timeline.sent / self.source.rate
 
+    def behind(self) -> float:
+        """Seconds of sound the recording should have had by now but didn't get (a fraction of one is normal)."""
+        return time.time() - self.timeline.start - self.seconds()
+
     def _create(self):
         if IS_WIN:
             import ctypes
-            k32 = ctypes.WinDLL("kernel32")
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.CreateNamedPipeW.restype = ctypes.c_void_p
             PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE, PIPE_WAIT = 0x2, 0x0, 0x0
             self._k32 = k32
@@ -839,9 +846,10 @@ class PipeFeeder(threading.Thread):
     def _win_write(self, b: bytes):
         import ctypes
         written = ctypes.c_ulong(0)
-        ok = self._k32.WriteFile(ctypes_void(self._pipe), b, len(b), ctypes.byref(written), None)
-        if not ok:
-            raise BrokenPipeError
+        for i in range(0, len(b), 1 << 18):  # (Windows refuses very big writes, and that used to end the sound)
+            part = b[i:i + (1 << 18)]
+            if not self._k32.WriteFile(ctypes_void(self._pipe), part, len(part), ctypes.byref(written), None):
+                raise BrokenPipeError(f"Windows error {ctypes.get_last_error()}")
 
     def _close(self):
         if IS_WIN and self._pipe:

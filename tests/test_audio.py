@@ -391,3 +391,15 @@ def test_one_bad_block_does_not_end_the_sound(monkeypatch, tmp_path):
     f.stop()
     f.join(3)
     t.join(3)
+
+
+def test_hours_of_sleep_are_filled_in_bit_by_bit():
+    tl = A.Timeline(1000, 0.0)
+    assert len(tl.pull(7200.0)) == tl.PAD * 1000 * 4
+    tl.push(7200.0, np.ones((10, 2), np.int16).tobytes())
+    n = 0
+    while tl.pending:
+        assert len(tl.pull(7201.0)) <= (tl.PAD * 1000 + 10) * 4
+        n += 1
+        assert n < 400
+    assert abs(tl.sent - 7_200_000) <= 100

@@ -1,5 +1,7 @@
 """Settings/library files that got damaged, and the ffmpeg command's audio timing."""
 import json
+import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -106,3 +108,79 @@ def test_pictures_too_wide_for_h264_on_a_graphics_card_use_hevc(tmp_path, monkey
     wide = ff.export_command("a.mp4", "b.mp4", 0, 1, precise=True, cfg=c, width=5120)
     tall = ff.export_command("a.mp4", "b.mp4", 0, 1, precise=True, cfg=c, width=5120, aspect="9:16")
     assert "hevc_nvenc" in wide and "h264_nvenc" in tall
+
+
+def _recorder(tmp_path, monkeypatch, fps):
+    """A real recording of a test picture at `fps` with two made-up sound sources."""
+    import clipvault.core.recorder as R
+    from clipvault.core import audio as A
+    from clipvault.core.library import Library
+    monkeypatch.setenv("CLIPVAULT_FAKE_AUDIO", "1")
+    c = Config(tmp_path / "s.json")
+    c.data["storage"]["folder"] = str(tmp_path / "v")
+    c.data["quality"].update(encoder="cpu", codec="h264", fps=fps, height=360)
+    ev = R.Events()
+    return R.Recorder(c, Library(c, ev), A.AudioEngine(c), None, ev), R
+
+
+def _wait(cond, secs):
+    t = time.time()
+    while not cond() and time.time() - t < secs:
+        time.sleep(.1)
+    return cond()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or ff.IS_WIN, reason="needs ffmpeg and the made-up picture")
+def test_sound_keeps_up_with_a_slow_picture(tmp_path, monkeypatch):
+    rec, _ = _recorder(tmp_path, monkeypatch, 1)  # (an almost still screen: ffmpeg used to stop taking sound)
+    rec.start()
+    try:
+        assert _wait(lambda: rec.run and rec.run.feeders, 5)
+        time.sleep(14)
+        assert [f for f in rec.run.feeders if f.behind() > 1] == []
+    finally:
+        rec._stop.set()
+        rec.stop()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or ff.IS_WIN, reason="needs ffmpeg and the made-up picture")
+def test_recording_restarts_when_its_sound_breaks(tmp_path, monkeypatch):
+    rec, R = _recorder(tmp_path, monkeypatch, 30)
+    rec.start()
+    try:
+        assert _wait(lambda: rec.run and rec.run.feeders and rec.run.feeders[0].seconds() > 1, 8)
+        first = rec.run
+        first.feeders[0].stop()  # (gone, as after a broken pipe)
+        first.feeders[0].join(3)
+        first.started -= 30
+        for _ in range(2):
+            first.grow_check = 0
+            with rec._lock:
+                rec._check_stall(rec.run)
+        assert rec.run is not first
+        assert _wait(lambda: all(f.seconds() > 1 for f in rec.run.feeders), 8)
+        again = rec.run
+        again.feeders[0].stop()  # (not over and over)
+        again.feeders[0].join(3)
+        again.started -= 30
+        for _ in range(3):
+            again.grow_check = 0
+            with rec._lock:
+                rec._check_stall(rec.run)
+        assert rec.run is again
+    finally:
+        rec._stop.set()
+        rec.stop()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or ff.IS_WIN, reason="needs ffmpeg and the made-up picture")
+def test_recording_works_where_the_extra_outputs_do_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(ff, "never_pause", lambda n: ["-map", "0:v", "-vf", "nosuchfilter", "-f", "null", "-"])
+    rec, _ = _recorder(tmp_path, monkeypatch, 30)
+    rec.start()
+    try:
+        assert _wait(lambda: rec._paced and rec.run and rec.run.feeders and rec.run.feeders[0].seconds() > 2, 20)
+        assert not rec._force_cpu_path
+    finally:
+        rec._stop.set()
+        rec.stop()

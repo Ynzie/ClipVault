@@ -293,6 +293,7 @@ class RecordPlan:
     def __init__(self, args: list[str], vendor: str, encoder: str, hdr_mode: str, zero_copy: bool,
                  description: str, audio_titles: list[str] | None = None):
         self.audio_titles = audio_titles or []
+        self.unpaced = False
         self.args, self.vendor, self.encoder = args, vendor, encoder
         self.hdr_mode, self.zero_copy, self.description = hdr_mode, zero_copy, description
 
@@ -313,13 +314,29 @@ AUDIO_SLACK = 0.05  # extra lateness (s) allowed to the audio before ffmpeg hold
 AAC_FRAME = 1024   # samples in every packet the AAC encoder writes (its first one is lead-in, before the real start)
 
 
+def never_pause(audio_inputs: int) -> list[str]:
+    """Extra outputs that keep ffmpeg from ever pausing an input.
+
+    It pauses every input that's more than 0.1 s ahead of the slowest track of the file. That's meant for files, where
+    nothing is lost by reading on later; a screen and a mic don't wait. While the screen hardly changed (the monitor
+    while you're in VR, a paused game) it was the sound: paused until the next frame, then read only a little further,
+    so it fell behind for good - at 1 frame a second a test recording of 25 s had 1.6 s of sound. 24 fps was fine.
+    A track that hasn't had its first packet yet counts as the slowest of all, and its input is never paused. So every
+    input gets one, in a file that goes nowhere, and it never gets a packet."""
+    out = ["-map", "0:v", "-vf", "select=0", "-f", "null", "-"]
+    for i in range(1, audio_inputs + 1):
+        out += ["-map", f"{i}:a", "-af", "aselect=0", "-f", "null", "-"]
+    return out
+
+
 def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path, t0: float,
                          display_hdr: hdrmod.DisplayHDR | None, force_cpu_path: bool = False,
-                         session_out: Path | None = None, session_plain: bool = False) -> RecordPlan:
+                         session_out: Path | None = None, session_plain: bool = False, paced: bool = False) -> RecordPlan:
     """audio_inputs: [{'pipe': path, 'rate': 48000, 'kind': 'system'|'mic'}]
 
     session_out: record a long recording directly into this MP4 (one write, nothing to join afterwards)
-    instead of the rolling buffer of 2-second pieces."""
+    instead of the rolling buffer of 2-second pieces.
+    paced: let ffmpeg pause its inputs (see never_pause below); only where the way around that doesn't work."""
     q = cfg.get("quality")
     h = cfg.get("hdr")
     rec = cfg.get("recording")
@@ -402,9 +419,8 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     # seconds after t0 (audio.Timeline sees to that), so packet N belongs at exactly N * 1024 samples (setts, below).
     # Timing it by when ffmpeg got round to *reading* it (with aresample=async) looked the same on a fast PC, but on a
     # busy one every late read became a hole: 0.1-0.4 s of silence, then as much audio cut to catch up again.
-    # The inputs keep their time-of-reading stamps, but only for ffmpeg's own scheduling: it pauses any input more than
-    # 0.1 s ahead of the slowest track, and when that's the screen capture, frames are lost. AUDIO_SLACK on top of the
-    # stamps lets the audio be that much later before it happens (much more would have it pause the audio instead).
+    # The inputs keep their time-of-reading stamps, which nothing but ffmpeg's own scheduling looks at (AUDIO_SLACK: see
+    # never_pause; it only matters when that's off).
     for i, ai in enumerate(audio_inputs, start=1):
         args += ["-use_wallclock_as_timestamps", "1", "-itsoffset", f"{-t0 + AUDIO_SLACK:.6f}",
                  "-f", "s16le", "-ar", str(ai["rate"]), "-ac", "2", "-i", ai["pipe"]]
@@ -458,6 +474,8 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
                  "-segment_format", "mpegts", "-reset_timestamps", "0",
                  "-segment_list", str(run_dir / "segments.csv"), "-segment_list_type", "csv",
                  str(run_dir / "seg_%06d.ts")]
+    if labels and not paced:
+        args += never_pause(len(labels))
 
     gpu_path = zero_copy or amf_scale or amf_hdr10
     desc = f"{VENDOR_LABEL.get(vendor, vendor)} · {enc} · {'zero-copy' if gpu_path else 'filtered'}"
@@ -468,6 +486,7 @@ def build_record_command(cfg, mon: dict, audio_inputs: list[dict], run_dir: Path
     elif hdr_mode == "hdr10":
         desc += " · HDR10"
     plan = RecordPlan(args, vendor, enc, hdr_mode, gpu_path, desc, titles)
+    plan.unpaced = bool(labels) and not paced
     plan.signature = (enc, hdr_mode, gpu_path, out_w, out_h, mon.get("w"), mon.get("h"), fps, tuple(titles),
                       q.get("rate_control"), cfr)
     return plan

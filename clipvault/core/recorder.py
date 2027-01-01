@@ -44,7 +44,9 @@ log = logging.getLogger("clipvault.recorder")
 
 EXPORT_STALL_S = 300      # an export whose output hasn't grown for this long is stuck (no limit on total time)
 CAPTURE_STALL_S = 45      # ffmpeg alive but nothing written for this long -> restart capture
-CAPTURE_STALL_SILENT_S = 180  # same, when there's no audio track (a still screen writes nothing at all)
+CAPTURE_STALL_SILENT_S = 180  # same, when that may be a still screen: there's no audio track, or its sound is still taken
+SOUND_BEHIND_S = 15       # ffmpeg is this far behind with taking sound: something broke
+SOUND_RETRY_S = 300       # restart capture for that at most this often
 
 
 class Events:
@@ -239,6 +241,9 @@ class Recorder:
         self._force_cpu_path = False
         self._fail_count = 0
         self._grab_fails = 0
+        self._paced = None           # True: ffmpeg.never_pause is off, being tried because capture failed with it
+        self._sound_bad = 0          # checks in a row that found the sound broken
+        self._sound_fixed = -1e9     # when capture was last restarted for that
         self.last_error = ""
         self.status_line = ""
         self._jobs = 0
@@ -287,6 +292,7 @@ class Recorder:
             self._force_cpu_path = False
             self._fail_count = 0
             self._grab_fails = 0
+            self._paced = None
             self._launching = True
             self.state = "starting"
         self.events.emit("state", self.state)
@@ -394,7 +400,7 @@ class Recorder:
 
         plan = ff.build_record_command(self.cfg, self.monitor, audio_inputs, run_dir, t0, self.display_hdr,
                                        force_cpu_path=self._force_cpu_path, session_out=run.session_part,
-                                       session_plain=self._session_level >= 1)
+                                       session_plain=self._session_level >= 1, paced=bool(self._paced))
         run.plan = plan
         run.tidy = run.session_part is not None and (self._session_level >= 1 or "hybrid" not in ff.session_movflags())
         try:
@@ -428,7 +434,9 @@ class Recorder:
             for line in run.proc.stderr:
                 line = line.rstrip()
                 # (harmless and endless: the audio's working timestamps wobble, the saved ones are counted)
-                if line and "Queue input is backward in time" not in line and "Last message repeated" not in line:
+                # (and at the end: the outputs of never_pause are empty, as they should be)
+                if line and not any(x in line for x in ("Queue input is backward in time", "Last message repeated",
+                                                        "No filtered frames for output", "Output file is empty")):
                     run.log.append(line)
         except Exception:
             pass
@@ -437,6 +445,8 @@ class Recorder:
         run, self.run = self.run, None
         if not run:
             return
+        # (with a sound track that ended early ffmpeg can hang while closing: the file survives being cut off)
+        broken = any(not f.is_alive() or f.behind() > SOUND_BEHIND_S for f in run.feeders)
         for f in run.feeders:
             f.ending = True
         try:
@@ -447,7 +457,7 @@ class Recorder:
                 except Exception:
                     pass
                 try:  # a long recording writes its index on close: give it time
-                    run.proc.wait(timeout=30 if run.session_part else 4)
+                    run.proc.wait(timeout=4 if broken or not run.session_part else 30)
                 except Exception:
                     run.proc.kill()
                     try:
@@ -505,6 +515,8 @@ class Recorder:
         if now - run.grow_check < 5:
             return
         run.grow_check = now
+        if self._check_sound(run):
+            return
         try:
             newest = run.session_part or max(run.dir.glob("seg_*.ts"), default=None)
             key = (newest.name, newest.stat().st_size) if newest else ()
@@ -513,7 +525,13 @@ class Recorder:
         if key != run.grow_key or not run.grow_at:
             run.grow_key, run.grow_at = key, now
             return
-        # audio keeps the current segment growing even on a still screen; without audio allow much longer
+        # A still screen writes nothing for a while: the next chunk needs its keyframe. Sound still being taken means
+        # ffmpeg is alive, so allow longer then and close the file properly (that keeps the sound so far)
+        alive = bool(run.feeders) and all(f.is_alive() and f.behind() < 5 for f in run.feeders)
+        if alive:
+            if now - run.grow_at > CAPTURE_STALL_SILENT_S:
+                self._restart_capture(f"nothing written for {now - run.grow_at:.0f} s")
+            return
         limit = CAPTURE_STALL_S if run.feeders else CAPTURE_STALL_SILENT_S
         if now - run.grow_at > limit and now - run.started > 30:
             log.warning("capture stalled (nothing written for %.0fs) - restarting ffmpeg", now - run.grow_at)
@@ -522,6 +540,23 @@ class Recorder:
                 run.proc.kill()
             except Exception:
                 pass
+
+    def _check_sound(self, run: Run) -> bool:
+        """A recording whose sound stopped goes on without it for hours, and nobody notices until it's too late."""
+        bad = [f for f in run.feeders if not f.is_alive() or f.behind() > SOUND_BEHIND_S]
+        self._sound_bad = self._sound_bad + 1 if bad and time.time() - run.started > 20 else 0
+        if self._sound_bad < 2 or time.monotonic() - self._sound_fixed < SOUND_RETRY_S:
+            return False
+        self._sound_bad, self._sound_fixed = 0, time.monotonic()
+        self._restart_capture("; ".join(f"{f.source.kind} sound " + (f"is {f.behind():.0f} s behind" if f.is_alive()
+                                                                     else f"stopped after {f.seconds():.0f} s") for f in bad))
+        return True
+
+    def _restart_capture(self, why: str):
+        """Close the file properly and go on in a new one (a long recording then has parts)."""
+        log.warning("restarting capture: %s", why)
+        self._kill_run()
+        self._relaunch()
 
     def _scan_session(self, run: Run):
         """Index the long-recording file as it grows: where each finished ~1 s chunk starts and what time
@@ -648,6 +683,14 @@ class Recorder:
             self._relaunch()
             return
         self._grab_fails = 0
+        if lived < 6 and run.plan and (run.plan.unpaced and self._paced is None or self._paced):
+            # can this FFmpeg not do never_pause's extra outputs? Try without; if that fails too, it was something else
+            self._paced = self._paced is None
+            log.warning("capture failed to start - trying it %s the extra outputs", "without" if self._paced else "with")
+            if self._paced:
+                time.sleep(0.5)
+                self._relaunch()
+                return
         if run.session_part is not None and lived < 20 and not run.frags and self.long is not None \
                 and not (lived < 6 and run.plan and run.plan.zero_copy and not self._force_cpu_path):
             # writing the long recording straight to its file doesn't work here: try the simpler format,
