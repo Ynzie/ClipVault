@@ -184,3 +184,26 @@ def test_recording_works_where_the_extra_outputs_do_not(tmp_path, monkeypatch):
     finally:
         rec._stop.set()
         rec.stop()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or ff.IS_WIN, reason="needs ffmpeg and the made-up picture")
+def test_a_still_screen_does_not_split_the_recording(tmp_path, monkeypatch):
+    rec, R = _recorder(tmp_path, monkeypatch, 30)
+    rec.start()
+    try:
+        assert _wait(lambda: rec.run and rec.run.feeders and rec.run.feeders[0].seconds() > 2, 8)
+        first, restarts = rec.run, []
+        monkeypatch.setattr(rec, "_restart_capture", restarts.append)
+        still = tmp_path / "still.mp4"  # (a file that doesn't grow)
+        still.write_bytes(b"x")
+        with rec._lock:
+            monkeypatch.setattr(first, "session_part", still)
+            for secs, n in ((600, 0), (1700, 0), (1900, 1)):
+                first.grow_key, first.grow_at, first.grow_check = ("still.mp4", 1), time.time() - secs, 0
+                first.started = time.time() - secs - 60
+                rec._check_stall(first)
+                assert len(restarts) == n and first.proc.poll() is None
+            first.session_part = None
+    finally:
+        rec._stop.set()
+        rec.stop()

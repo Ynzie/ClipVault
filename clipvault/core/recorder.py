@@ -44,9 +44,10 @@ log = logging.getLogger("clipvault.recorder")
 
 EXPORT_STALL_S = 300      # an export whose output hasn't grown for this long is stuck (no limit on total time)
 CAPTURE_STALL_S = 45      # ffmpeg alive but nothing written for this long -> restart capture
-CAPTURE_STALL_SILENT_S = 180  # same, when that may be a still screen: there's no audio track, or its sound is still taken
+CAPTURE_STALL_SILENT_S = 180  # same, when there's no audio track (a still screen writes nothing at all)
+CAPTURE_STALL_ALIVE_S = 1800  # same, while ffmpeg still takes sound: that's a still screen (the monitor while you're in VR)
 SOUND_BEHIND_S = 15       # ffmpeg is this far behind with taking sound: something broke
-SOUND_RETRY_S = 300       # restart capture for that at most this often
+SOUND_RETRY_S = 300       # wait this long before restarting capture for that again, and twice as long each time after
 
 
 class Events:
@@ -244,6 +245,7 @@ class Recorder:
         self._paced = None           # True: ffmpeg.never_pause is off, being tried because capture failed with it
         self._sound_bad = 0          # checks in a row that found the sound broken
         self._sound_fixed = -1e9     # when capture was last restarted for that
+        self._sound_wait = 0.0       # how long to leave it alone after that
         self.last_error = ""
         self.status_line = ""
         self._jobs = 0
@@ -293,6 +295,7 @@ class Recorder:
             self._fail_count = 0
             self._grab_fails = 0
             self._paced = None
+            self._sound_wait = 0.0
             self._launching = True
             self.state = "starting"
         self.events.emit("state", self.state)
@@ -526,10 +529,10 @@ class Recorder:
             run.grow_key, run.grow_at = key, now
             return
         # A still screen writes nothing for a while: the next chunk needs its keyframe. Sound still being taken means
-        # ffmpeg is alive, so allow longer then and close the file properly (that keeps the sound so far)
+        # ffmpeg is alive: every restart splits the recording, so only after very long, and the file is closed properly
         alive = bool(run.feeders) and all(f.is_alive() and f.behind() < 5 for f in run.feeders)
         if alive:
-            if now - run.grow_at > CAPTURE_STALL_SILENT_S:
+            if now - run.grow_at > CAPTURE_STALL_ALIVE_S:
                 self._restart_capture(f"nothing written for {now - run.grow_at:.0f} s")
             return
         limit = CAPTURE_STALL_S if run.feeders else CAPTURE_STALL_SILENT_S
@@ -545,9 +548,10 @@ class Recorder:
         """A recording whose sound stopped goes on without it for hours, and nobody notices until it's too late."""
         bad = [f for f in run.feeders if not f.is_alive() or f.behind() > SOUND_BEHIND_S]
         self._sound_bad = self._sound_bad + 1 if bad and time.time() - run.started > 20 else 0
-        if self._sound_bad < 2 or time.monotonic() - self._sound_fixed < SOUND_RETRY_S:
+        if self._sound_bad < 2 or time.monotonic() - self._sound_fixed < self._sound_wait:
             return False
         self._sound_bad, self._sound_fixed = 0, time.monotonic()
+        self._sound_wait = max(SOUND_RETRY_S, self._sound_wait * 2)  # (every restart is one more file)
         self._restart_capture("; ".join(f"{f.source.kind} sound " + (f"is {f.behind():.0f} s behind" if f.is_alive()
                                                                      else f"stopped after {f.seconds():.0f} s") for f in bad))
         return True
